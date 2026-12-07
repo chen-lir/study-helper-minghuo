@@ -1,1 +1,1 @@
-# study_helper_-minghuo
+# study-helper-minghuo
