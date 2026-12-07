@@ -1,0 +1,64 @@
+# .NET、Visual Studio 和本地构建
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+TestResults/
+*.trx
+/artifacts/
+/dist/
+/build/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 环境配置、密钥及证书
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+*.pvk
+*.snk
+/secrets/
+/credentials/
+
+# 运行数据与用户材料
+*.log
+logs/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+/data/
+/deploy/data/
+/uploads/
+/materials/
+/captures/
+/ocr-output/
+/models/
+*.gguf
+*.safetensors
+*.onnx
+*.traineddata
+
+# 操作系统临时文件
+.DS_Store
+Thumbs.db
