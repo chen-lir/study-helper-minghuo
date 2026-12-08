@@ -37,6 +37,7 @@ htmlcov/
 *.snk
 /secrets/
 /credentials/
+*.dpapi
 
 # 运行数据与用户材料
 *.log
