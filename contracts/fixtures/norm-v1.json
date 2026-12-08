@@ -1,0 +1,47 @@
+[
+  {
+    "text": "ＡＢＣ １２３—Test café",
+    "features": [
+      "123",
+      "123 test",
+      "abc",
+      "abc 123",
+      "caf",
+      "test",
+      "test caf"
+    ]
+  },
+  {
+    "text": "OCR：学习 理解 ２．０",
+    "features": [
+      "0",
+      "2",
+      "2 0",
+      "ocr",
+      "学习",
+      "理解"
+    ]
+  },
+  {
+    "text": "𠀀学习，Windows １１",
+    "features": [
+      "11",
+      "windows",
+      "windows 11",
+      "𠀀学",
+      "学习"
+    ]
+  },
+  {
+    "text": "a ｶﾀｶﾅ B",
+    "features": [
+      "a",
+      "a b",
+      "b"
+    ]
+  },
+  {
+    "text": "",
+    "features": []
+  }
+]
