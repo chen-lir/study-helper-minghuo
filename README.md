@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-已提供 M0 的文档解析、预览和模型协议验证工具。可使用 PostgreSQL 完成安装实例注册、健康检查，以及 M2 的文档预留、流式上传、后台解析和索引下载。Windows 桌面核心支持本地校验、上传及验证下载后的索引。
+已提供 M0 的文档解析、预览和模型协议验证工具。可使用 PostgreSQL 完成安装实例注册、健康检查，以及 M2 的文档预留、流式上传、后台解析和索引下载。Windows 桌面资料窗口支持同意后导入、查看分析状态，以及重启后恢复待上传记录。
 
 ## 项目文档
 
@@ -29,6 +29,18 @@ python -m pytest backend/tests -q
 ~~~
 
 解析命令、样本说明和验证范围见 [M0 文档解析验证](docs/review/m0-document-parser.md)。后端注册、迁移与数据库测试见 [M1 安装实例注册验证](docs/review/m1-installation-registry.md)。文档接口和验证范围见 [M2 文档预留验证](docs/review/m2-document-reservations.md)。上传、Worker 与首版验收进度见 [M2 原文件上传与索引验收](docs/review/m2-source-analysis.md)。完整软件的构建、集成测试和发布验收见开发与审核规范第 11 节。
+
+## 启动 Windows 资料窗口
+
+在 Windows 上安装 .NET 10 SDK，并准备可访问的明惑 HTTPS 服务。将下面的示例地址替换为实际服务地址。
+
+~~~powershell
+$env:MINGHUO_SERVICE_URL = 'https://minghuo.example'
+dotnet restore Minghuo.sln --locked-mode
+dotnet run --project desktop/Minghuo.App -c Release
+~~~
+
+可运行 WPF 窗口、SQLite 与 DPAPI 验证程序，命令见 [桌面资料窗口验证](docs/review/m2-desktop-library.md)。
 
 ## 协作
 

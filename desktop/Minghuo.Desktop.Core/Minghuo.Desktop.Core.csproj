@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="InstallationSmoke" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="[10.0.15]" />
   </ItemGroup>
 </Project>

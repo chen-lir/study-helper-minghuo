@@ -1,0 +1,288 @@
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Windows;
+using System.Windows.Threading;
+using Microsoft.Data.Sqlite;
+using Microsoft.Win32;
+using Minghuo.Desktop.Core;
+
+namespace Minghuo.App;
+
+public partial class MainWindow : Window
+{
+    private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly CancellationTokenSource closing = new();
+    private LocalDocumentStore? store;
+    private DocumentImportClient? client;
+    private bool registered;
+    private bool busy;
+    private bool refreshing;
+    private string serviceOrigin = "";
+
+    private readonly string? configured;
+    private readonly string dataRoot;
+
+    public MainWindow() : this(Environment.GetEnvironmentVariable("MINGHUO_SERVICE_URL"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Minghuo"))
+    {
+    }
+
+    internal MainWindow(string? configured, string dataRoot)
+    {
+        this.configured = configured;
+        this.dataRoot = dataRoot;
+        InitializeComponent();
+        Loaded += (_, _) => InitializeLibrary();
+        timer.Tick += RefreshTick;
+        Closed += CloseLibrary;
+    }
+
+    private void InitializeLibrary()
+    {
+        try
+        {
+
+            if (!Uri.TryCreate(configured, UriKind.Absolute, out var service) ||
+                service.Scheme != Uri.UriSchemeHttps || service.UserInfo.Length != 0 ||
+                service.AbsolutePath != "/" || service.Query.Length != 0 || service.Fragment.Length != 0)
+            {
+                Message.Text = "请在启动前设置 MINGHUO_SERVICE_URL，填写明惑服务的 HTTPS 地址。";
+                return;
+            }
+
+            var origin = serviceOrigin = service.GetLeftPart(UriPartial.Authority);
+            var profile = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(origin)));
+            var directory = Path.Combine(dataRoot, profile);
+            store = new LocalDocumentStore(Path.Combine(directory, "library.sqlite3"));
+            client = new DocumentImportClient(service,
+                InstallationIdentity.LoadOrCreate(Path.Combine(directory, "installation.dpapi")));
+            Reload();
+            Message.Text = Documents.Items.Count == 0 ? "请选择 PDF 或 DOCX 文件。" : "";
+            timer.Start();
+        }
+        catch (Exception error) when (IsExpected(error))
+        {
+            Message.Text = "无法打开本机资料库，请检查 Windows 用户或本地存储。";
+        }
+        finally
+        {
+            UpdateActions();
+        }
+    }
+
+    private async void ImportClick(object sender, RoutedEventArgs e)
+    {
+        var selection = ChooseDocument();
+        if (selection is null)
+            return;
+        await RunAsync(async token =>
+        {
+            var source = await DocumentImportClient.InspectAsync(selection, token);
+            token.ThrowIfCancellationRequested();
+            var choice = MessageBox.Show(this,
+                $"将「{source.DisplayName}」的完整原文件发送至 {serviceOrigin} 进行分析？",
+                "确认上传", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+            if (choice != MessageBoxResult.Yes)
+                return;
+            var record = store!.Add(source, "v1");
+            Reload(record.Id);
+            await Upload(record, token);
+        });
+    }
+
+    private async void ResumeClick(object sender, RoutedEventArgs e)
+    {
+        if (Documents.SelectedItem is not DocumentRow { Document.State: "awaiting_upload" } row)
+            return;
+        await RunAsync(async token =>
+        {
+            var record = row.Document;
+            await EnsureRegistered(token);
+            try
+            {
+                var status = await client!.GetStatusAsync(record.Id, token);
+                store!.SaveStatus(status);
+                Reload(record.Id);
+                if (status.State != "awaiting_upload")
+                {
+                    Message.Text = "";
+                    return;
+                }
+            }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+            {
+                // The prior reservation may not have reached the service.
+            }
+            try
+            {
+                await Upload(record, token);
+            }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or DocumentSourceChangedException)
+            {
+                var path = ChooseDocument();
+                if (path is null)
+                {
+                    Message.Text = "继续上传时，请重新选择原来的文件。";
+                    return;
+                }
+                var selected = await DocumentImportClient.InspectAsync(path, token);
+                record = store!.Relocate(record, selected);
+                await Upload(record, token);
+            }
+        });
+    }
+
+    private async void RefreshClick(object sender, RoutedEventArgs e) =>
+        await RunAsync(token => RefreshAsync(all: true, token));
+
+    private async void RefreshTick(object? sender, EventArgs e)
+    {
+        if (busy || refreshing || !IsVisible || store is null || client is null)
+            return;
+        refreshing = true;
+        try
+        {
+            await RefreshAsync(all: false, closing.Token);
+        }
+        catch (Exception error) when (IsExpected(error))
+        {
+            if (!busy && !closing.IsCancellationRequested)
+                Message.Text = "暂时无法刷新分析状态，可稍后重试。";
+        }
+        finally
+        {
+            refreshing = false;
+        }
+    }
+
+    private async Task RefreshAsync(bool all, CancellationToken token)
+    {
+        var records = store!.ReadAll().Where(document => all || document.State is "queued" or "parsing" or "graphing").ToArray();
+        if (records.Length == 0)
+            return;
+        await EnsureRegistered(token);
+        foreach (var record in records)
+        {
+            try
+            {
+                store!.SaveStatus(await client!.GetStatusAsync(record.Id, token));
+            }
+            catch (HttpRequestException error) when (
+                error.StatusCode == HttpStatusCode.NotFound && record.State == "awaiting_upload")
+            {
+                // This local import may have been interrupted before the reservation reached the server.
+            }
+        }
+        if ((all || !busy) && !token.IsCancellationRequested)
+        {
+            Reload();
+            Message.Text = "";
+        }
+    }
+
+    private async Task Upload(LocalDocument record, CancellationToken token)
+    {
+        Message.Text = "正在核对并上传文件…";
+        await EnsureRegistered(token);
+        var status = await client!.ImportAsync(record.Id, record.Source, record.ConsentVersion, token);
+        store!.SaveStatus(status);
+        Reload(record.Id);
+        Message.Text = "";
+    }
+
+    private async Task EnsureRegistered(CancellationToken token)
+    {
+        if (registered)
+            return;
+        await client!.RegisterAsync(token);
+        registered = true;
+    }
+
+    private async Task RunAsync(Func<CancellationToken, Task> operation)
+    {
+        if (busy || store is null || client is null)
+            return;
+        busy = true;
+        UpdateActions();
+        try
+        {
+            await operation(closing.Token);
+        }
+        catch (Exception error) when (IsExpected(error))
+        {
+            if (!closing.IsCancellationRequested)
+                Message.Text = error switch
+                {
+                    InvalidDataException => "文件格式、文件内容或服务响应无效，请核对所选文件。",
+                    HttpRequestException or OperationCanceledException => "暂时无法连接或完成请求，请稍后刷新或继续上传。",
+                    SqliteException or CryptographicException => "无法读写本机资料库。",
+                    _ => "无法读取文件，请检查文件和本机权限。"
+                };
+        }
+        finally
+        {
+            busy = false;
+            if (!closing.IsCancellationRequested)
+                UpdateActions();
+        }
+    }
+
+    private static bool IsExpected(Exception error) =>
+        error is IOException or UnauthorizedAccessException or InvalidDataException or HttpRequestException
+            or OperationCanceledException or SqliteException or CryptographicException or System.Text.Json.JsonException;
+
+    private string? ChooseDocument()
+    {
+        var dialog = new OpenFileDialog { Filter = "PDF 和 Word 文档|*.pdf;*.docx", CheckFileExists = true };
+        return dialog.ShowDialog(this) == true ? dialog.FileName : null;
+    }
+
+    private void Reload(Guid? select = null)
+    {
+        select ??= (Documents.SelectedItem as DocumentRow)?.Document.Id;
+        var rows = store!.ReadAll().Select(document => new DocumentRow(document)).ToArray();
+        Documents.ItemsSource = rows;
+        Documents.SelectedItem = rows.FirstOrDefault(row => row.Document.Id == select);
+        UpdateActions();
+    }
+
+    private void SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) =>
+        UpdateActions();
+
+    private void UpdateActions()
+    {
+        var available = !busy && client is not null && store is not null;
+        ImportButton.IsEnabled = available;
+        RefreshButton.IsEnabled = available;
+        ResumeButton.IsEnabled = available &&
+            Documents.SelectedItem is DocumentRow { Document.State: "awaiting_upload" };
+    }
+
+    private void CloseLibrary(object? sender, EventArgs e)
+    {
+        timer.Stop();
+        closing.Cancel();
+        client?.Dispose();
+    }
+
+    private sealed record DocumentRow(LocalDocument Document)
+    {
+        public string Name => Document.Source.DisplayName;
+        public string Format => Document.Source.Format.ToUpperInvariant();
+        public string LocalTime => Document.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        public string State => Document.State switch
+        {
+            "awaiting_upload" => "等待上传",
+            "queued" => "排队中",
+            "parsing" or "graphing" => "分析中",
+            "ready" => "分析就绪",
+            "failed" => "分析失败",
+            "deleting" => "删除中",
+            "deleted" => "已删除",
+            _ => "状态未知"
+        };
+    }
+}

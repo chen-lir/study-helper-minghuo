@@ -1,0 +1,97 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using Minghuo.App;
+using Minghuo.Desktop.Core;
+
+internal static class LibrarySmoke
+{
+    public static async Task RunAsync(string directory)
+    {
+        var sourceDirectory = Path.GetFullPath(Path.Combine(directory, "library-" + Guid.NewGuid().ToString("N")));
+        Directory.CreateDirectory(sourceDirectory);
+        var originalPath = Path.Combine(sourceDirectory, "synthetic-private-title.pdf");
+        await File.WriteAllTextAsync(originalPath, "%PDF-1.7\nsynthetic local library");
+        var original = await DocumentImportClient.InspectAsync(originalPath);
+        const string origin = "https://example.invalid";
+        var profile = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(origin)));
+        var database = Path.Combine(sourceDirectory, profile, "library.sqlite3");
+        var store = new LocalDocumentStore(database);
+        var added = store.Add(original, "v1");
+        var restored = new LocalDocumentStore(database).ReadAll().Single();
+        if (restored.Id != added.Id || restored.Source.Path != originalPath ||
+            restored.ConsentVersion != "v1" || restored.State != "awaiting_upload")
+            throw new InvalidOperationException("The pending import did not survive reopening the database.");
+
+        var copy = Path.Combine(sourceDirectory, "file-moved.pdf");
+        File.Copy(originalPath, copy);
+        var moved = store.Relocate(restored, await DocumentImportClient.InspectAsync(copy));
+        if (moved.Source.DisplayName != original.DisplayName || store.ReadAll().Single().Source.Path != copy)
+            throw new InvalidOperationException("Replacing a path changed the original document reservation.");
+
+        var bytes = await File.ReadAllBytesAsync(database);
+        if (bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(original.DisplayName)) >= 0 ||
+            bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(copy)) >= 0)
+            throw new InvalidOperationException("The local database contains unprotected source details.");
+
+        await VerifyWindowAsync(sourceDirectory, origin);
+
+        store.SaveStatus(new DocumentStatus(added.Id, original.DisplayName, "pdf", "queued", "queued",
+            0, DateTimeOffset.UnixEpoch));
+        store.SaveStatus(new DocumentStatus(added.Id, original.DisplayName, "pdf", "awaiting_upload", "awaiting_upload",
+            0, DateTimeOffset.UnixEpoch.AddSeconds(-1)));
+        if (store.ReadAll().Single().State != "queued")
+            throw new InvalidOperationException("A delayed server status overwrote a newer state.");
+    }
+
+    private static async Task VerifyWindowAsync(string directory, string origin)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var window = new MainWindow(origin, directory)
+                {
+                    ShowActivated = false, ShowInTaskbar = false, Opacity = 0
+                };
+                window.Loaded += (_, _) =>
+                {
+                    try
+                    {
+                        var grid = (DataGrid)window.FindName("Documents");
+                        if (grid.Items.Count != 1)
+                            throw new InvalidOperationException("The window did not load the saved document.");
+                        grid.SelectedIndex = 0;
+                        if (!((Button)window.FindName("ResumeButton")).IsEnabled)
+                            throw new InvalidOperationException("The pending document cannot be resumed from the window.");
+                        completion.TrySetResult();
+                    }
+                    catch (Exception error)
+                    {
+                        completion.TrySetException(error);
+                    }
+                    finally
+                    {
+                        window.Close();
+                        Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+                    }
+                };
+                window.Show();
+                Dispatcher.Run();
+            }
+            catch (Exception error)
+            {
+                completion.TrySetException(error);
+            }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        if (!thread.Join(TimeSpan.FromSeconds(5)))
+            throw new InvalidOperationException("The desktop test window did not close.");
+    }
+}

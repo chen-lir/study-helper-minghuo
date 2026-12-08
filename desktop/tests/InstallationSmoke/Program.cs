@@ -44,7 +44,8 @@ catch (System.Security.Cryptography.CryptographicException)
         throw new InvalidOperationException("Invalid protected data was overwritten.");
 }
 await ImportSmoke.RunAsync(loaded, args[0]);
-Console.WriteLine("Installation identity and document import checks passed.");
+await LibrarySmoke.RunAsync(args[0]);
+Console.WriteLine("Installation identity, document import, and desktop library checks passed.");
 
 sealed class RegistrationHandler(Guid id) : HttpMessageHandler
 {

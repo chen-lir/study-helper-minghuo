@@ -52,7 +52,7 @@ internal static class ImportSmoke
             await action();
             throw new InvalidOperationException("A corrupt or changed document was accepted.");
         }
-        catch (InvalidDataException)
+        catch (Exception error) when (error is InvalidDataException or DocumentSourceChangedException)
         {
         }
     }
