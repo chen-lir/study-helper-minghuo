@@ -8,6 +8,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../../../contracts/fixtures/norm-v1.json" Link="norm-v1.json" CopyToOutputDirectory="PreserveNewest" />
     <Using Include="System.IO" />
     <Using Include="System.Net.Http" />
     <ProjectReference Include="../../Minghuo.Desktop.Core/Minghuo.Desktop.Core.csproj" />
