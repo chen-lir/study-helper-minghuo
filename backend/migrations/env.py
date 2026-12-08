@@ -2,7 +2,7 @@ from alembic import context
 from sqlalchemy import create_engine
 
 from minghuo.api.app import database_url
-from minghuo.api.registry import metadata
+from minghuo.api.documents import metadata
 
 if context.is_offline_mode():
     context.configure(url=database_url(), target_metadata=metadata, literal_binds=True)

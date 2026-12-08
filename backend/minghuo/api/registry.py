@@ -56,7 +56,10 @@ class Registry:
 
     def authenticate(self, install_id: UUID, secret: bytes) -> bool:
         with self.engine.begin() as db:
-            return self._verify(db, install_id, self.digest(install_id, secret))
+            return self.authenticate_in_transaction(db, install_id, secret)
+
+    def authenticate_in_transaction(self, db, install_id: UUID, secret: bytes) -> bool:
+        return self._verify(db, install_id, self.digest(install_id, secret))
 
     def _verify(self, db, install_id: UUID, candidate: bytes) -> bool:
         scope = installations.c.install_id == install_id
