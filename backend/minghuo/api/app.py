@@ -17,6 +17,7 @@ from starlette.requests import ClientDisconnect
 from . import documents as docs
 from .preview import preview_anchor, render_preview
 from .registry import Registry
+from .retry import retry_analysis
 from .transfer import TransferError, read_index, receive
 
 HEX_SECRET = re.compile(r"[a-f0-9]{64}")
@@ -379,5 +380,55 @@ def create_app() -> FastAPI:
             return problem(
                 request, 503, "SERVICE_UNAVAILABLE", "Preview unavailable", True
             )
+
+    @app.post("/v1/documents/{doc_id}/retry", status_code=202)
+    async def retry_document(request: Request, doc_id: str):
+        authorization = credentials(request)
+        if authorization is None:
+            return problem(request, 401, "INVALID_CREDENTIALS", "Invalid credentials")
+        key = parse_id(doc_id)
+        payload = bytearray()
+        oversized = False
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > 2048:
+                oversized = True
+                break
+            payload.extend(chunk)
+
+        def perform():
+            install_id, secret = authorization
+            if not registry.authenticate(install_id, secret):
+                raise TransferError(401, "INVALID_CREDENTIALS")
+            if key is None:
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            if oversized:
+                raise TransferError(413, "LIMIT_EXCEEDED")
+            try:
+                value = json.loads(payload)
+                request_id = (
+                    parse_id(value["requestId"])
+                    if (
+                        isinstance(value, dict)
+                        and set(value) == {"requestId"}
+                        and isinstance(value["requestId"], str)
+                    )
+                    else None
+                )
+            except (ValueError, RecursionError):
+                request_id = None
+            if request_id is None:
+                raise TransferError(422, "INVALID_REQUEST_ID")
+            with engine.begin() as db:
+                return retry_analysis(db, install_id, key, request_id)
+
+        try:
+            state = await run_in_threadpool(perform)
+        except TransferError as exc:
+            return problem(request, exc.status, exc.code, "Retry unavailable")
+        except SQLAlchemyError:
+            return problem(
+                request, 503, "SERVICE_UNAVAILABLE", "Retry unavailable", True
+            )
+        return JSONResponse({"state": state}, status_code=202)
 
     return app

@@ -20,7 +20,7 @@ from test_parser import docx_bytes, pdf_bytes
 from minghuo.api.app import create_app, database_url, load_pepper
 from minghuo.api.pipeline_storage import jobs, source_parts
 from minghuo.api.registry import Registry, installations
-from minghuo.worker.analysis import claim, finish, run_one
+from minghuo.worker.analysis import AnalysisError, claim, finish, run_one
 
 
 @pytest.fixture
@@ -382,3 +382,107 @@ def test_upload_and_background_index(registry_db, kind, source):
                 .values(revoked_at=func.now())
             )
         assert client.get(route + "?revision=1", headers=auth).status_code == 401
+
+
+def test_manual_analysis_retry_is_scoped_and_idempotent(registry_db):
+    owner, outsider, doc_id = uuid4(), uuid4(), uuid4()
+    auth = headers(owner, secrets.token_hex(32))
+    other = headers(outsider, secrets.token_hex(32))
+    source = pdf_bytes()
+    digest = sha256(source).hexdigest()
+    base = f"/v1/documents/{doc_id}"
+    url = base + "/retry"
+    pending_request = {"requestId": str(uuid4())}
+    retry_request = {"requestId": str(uuid4())}
+    with TestClient(create_app()) as client:
+        assert client.put(f"/v1/installations/{owner}", headers=auth).status_code == 201
+        assert (
+            client.put(f"/v1/installations/{outsider}", headers=other).status_code
+            == 201
+        )
+        assert (
+            client.put(
+                base,
+                headers=auth,
+                json={
+                    "displayName": "fixture.pdf",
+                    "format": "pdf",
+                    "sizeBytes": len(source),
+                    "sha256": digest,
+                    "consentVersion": "v1",
+                },
+            ).status_code
+            == 201
+        )
+        assert client.post(url, json=retry_request).status_code == 401
+        assert (
+            client.post(url, headers=auth, json={"requestId": "invalid"}).status_code
+            == 422
+        )
+        assert client.post(url, headers=other, json=pending_request).status_code == 404
+        response = client.post(url, headers=auth, json=pending_request)
+        assert response.status_code == 202
+        assert response.json() == {"state": "awaiting_upload"}
+        assert (
+            client.put(
+                base + "/source",
+                headers=dict(auth, **{"X-Content-SHA256": digest}),
+                content=source,
+            ).status_code
+            == 202
+        )
+
+        with registry_db.begin() as db:
+            db.execute(jobs.update().values(attempt=3))
+        exhausted = claim(registry_db)
+        assert exhausted is not None
+        assert finish(
+            registry_db,
+            exhausted,
+            error=AnalysisError("PARSER_TIMEOUT", retryable=True),
+        )
+        status = client.get(base, headers=auth).json()
+        assert (status["state"], status["retryable"], status["errorCode"]) == (
+            "failed",
+            True,
+            "PARSER_TIMEOUT",
+        )
+        assert client.post(url, headers=auth, json=pending_request).json() == {
+            "state": "awaiting_upload"
+        }
+        assert client.get(base, headers=auth).json()["state"] == "failed"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            replies = list(
+                pool.map(
+                    lambda _: client.post(url, headers=auth, json=retry_request),
+                    range(4),
+                )
+            )
+        assert all(
+            reply.status_code == 202 and reply.json() == {"state": "queued"}
+            for reply in replies
+        )
+        assert (
+            client.post(url, headers=auth, json={"requestId": str(uuid4())}).status_code
+            == 409
+        )
+        assert not finish(registry_db, exhausted, package=(b"old", digest, 3))
+        with registry_db.connect() as db:
+            assert db.scalar(select(func.count()).select_from(jobs)) == 1
+            assert db.scalar(select(jobs.c.attempt)) == 0
+            assert db.scalar(select(source_parts.c.bytes)) == source
+
+        claimed = claim(registry_db)
+        assert claimed is not None and claimed["claim_fence"] > exhausted["claim_fence"]
+        assert finish(registry_db, claimed, error=AnalysisError("INVALID_DOCUMENT"))
+        status = client.get(base, headers=auth).json()
+        assert status["retryable"] is False
+        assert client.post(url, headers=auth, json=retry_request).json() == {
+            "state": "queued"
+        }
+        assert (
+            client.post(url, headers=auth, json={"requestId": str(uuid4())}).status_code
+            == 409
+        )
+        assert client.get(base, headers=auth).json()["state"] == "failed"

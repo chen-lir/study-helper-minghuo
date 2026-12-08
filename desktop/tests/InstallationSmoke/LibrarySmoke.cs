@@ -45,6 +45,23 @@ internal static class LibrarySmoke
             0, DateTimeOffset.UnixEpoch.AddSeconds(-1)));
         if (store.ReadAll().Single().State != "queued")
             throw new InvalidOperationException("A delayed server status overwrote a newer state.");
+
+        var failure = new DocumentStatus(added.Id, original.DisplayName, "pdf", "failed", "failed",
+            0, DateTimeOffset.UnixEpoch.AddSeconds(2), "PARSER_TIMEOUT", true);
+        store.SaveStatus(failure);
+        var request = store.BeginAnalysisRetry(added.Id);
+        var reopened = new LocalDocumentStore(database);
+        reopened.SaveStatus(failure);
+        if (request is null || reopened.BeginAnalysisRetry(added.Id) != request
+            || reopened.ReadAll().Single() is not { ErrorCode: "PARSER_TIMEOUT", Retryable: true })
+            throw new InvalidOperationException("The failed import did not retain its retry request after reopening.");
+        reopened.SaveStatus(failure with { State = "queued", Retryable = false, UpdatedAt = failure.UpdatedAt.AddSeconds(1) });
+        if (reopened.BeginAnalysisRetry(added.Id) is not null)
+            throw new InvalidOperationException("A queued document can still be retried.");
+        reopened.SaveStatus(failure with { UpdatedAt = failure.UpdatedAt.AddSeconds(2) });
+        var next = reopened.BeginAnalysisRetry(added.Id);
+        if (next is null || next == request)
+            throw new InvalidOperationException("A later failure reused an already acknowledged request.");
     }
 
     private static async Task VerifyWindowAsync(string directory, string origin)

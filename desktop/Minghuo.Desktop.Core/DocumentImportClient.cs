@@ -32,7 +32,8 @@ public sealed class DocumentSourceChangedException() : IOException("The selected
 }
 
 public sealed record DocumentStatus(
-    Guid Id, string DisplayName, string Format, string State, string Stage, int Revision, DateTimeOffset UpdatedAt);
+    Guid Id, string DisplayName, string Format, string State, string Stage, int Revision, DateTimeOffset UpdatedAt,
+    string? ErrorCode = null, bool Retryable = false);
 
 public abstract record SourcePreview;
 public sealed record PdfPagePreview(byte[] Png) : SourcePreview;
@@ -140,6 +141,15 @@ public sealed class DocumentImportClient : IDisposable
         }
 
         return await GetStatusAsync(documentId, cancellationToken);
+    }
+
+    public async Task RetryAnalysisAsync(Guid documentId, Guid requestId, CancellationToken cancellationToken = default)
+    {
+        if (requestId == Guid.Empty)
+            throw new ArgumentException("A persistent retry request ID is required.", nameof(requestId));
+        using var request = identity.CreateRequest(service, HttpMethod.Post, DocumentPath(documentId) + "/retry");
+        request.Content = JsonContent.Create(new { RequestId = requestId }, options: JsonOptions);
+        using var reply = await SendAsync(request, cancellationToken);
     }
 
     public async Task<DocumentStatus> GetStatusAsync(Guid documentId, CancellationToken cancellationToken = default)

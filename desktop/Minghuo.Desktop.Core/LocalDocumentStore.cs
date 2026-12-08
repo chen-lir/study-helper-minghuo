@@ -6,7 +6,8 @@ using Microsoft.Data.Sqlite;
 namespace Minghuo.Desktop.Core;
 
 public sealed record LocalDocument(
-    Guid Id, ImportSource Source, string ConsentVersion, string State, int Revision, DateTimeOffset UpdatedAt);
+    Guid Id, ImportSource Source, string ConsentVersion, string State, int Revision, DateTimeOffset UpdatedAt,
+    string? ErrorCode = null, bool Retryable = false);
 
 public sealed class LocalDocumentStore
 {
@@ -52,8 +53,17 @@ public sealed class LocalDocumentStore
                     PRAGMA user_version = 1;
                     """;
                 migration.ExecuteNonQuery();
-                break;
+                goto case 1;
             case 1:
+                migration.CommandText = """
+                    ALTER TABLE documents_local ADD COLUMN error_code TEXT;
+                    ALTER TABLE documents_local ADD COLUMN retryable INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE documents_local ADD COLUMN retry_request_id TEXT;
+                    PRAGMA user_version = 2;
+                    """;
+                migration.ExecuteNonQuery();
+                break;
+            case 2:
                 break;
             default:
                 throw new InvalidDataException("Unsupported local document database version.");
@@ -90,7 +100,7 @@ public sealed class LocalDocumentStore
         using var command = db.CreateCommand();
         command.CommandText = """
             SELECT doc_id, protected_source, sha256, format, size_bytes, consent_version,
-                   cloud_state, revision, updated_at
+                   cloud_state, revision, updated_at, error_code, retryable
             FROM documents_local ORDER BY updated_at DESC, doc_id;
             """;
         using var rows = command.ExecuteReader();
@@ -102,7 +112,8 @@ public sealed class LocalDocumentStore
                 Guid.ParseExact(rows.GetString(0), "D"),
                 new ImportSource(source.Path, source.Name, rows.GetString(3), rows.GetInt64(4), rows.GetString(2)),
                 rows.GetString(5), rows.GetString(6), rows.GetInt32(7),
-                DateTimeOffset.ParseExact(rows.GetString(8), "O", CultureInfo.InvariantCulture)));
+                DateTimeOffset.ParseExact(rows.GetString(8), "O", CultureInfo.InvariantCulture),
+                rows.IsDBNull(9) ? null : rows.GetString(9), rows.GetBoolean(10)));
         }
         return documents;
     }
@@ -113,15 +124,33 @@ public sealed class LocalDocumentStore
         using var command = db.CreateCommand();
         command.CommandText = """
             UPDATE documents_local SET cloud_state = $state, revision = $revision,
-                updated_at = $updated, remote_updated_at = $updated
+                updated_at = $updated, remote_updated_at = $updated, error_code = $error, retryable = $retryable,
+                retry_request_id = CASE WHEN revision < $revision OR remote_updated_at < $updated
+                    OR $state <> 'failed' THEN NULL ELSE retry_request_id END
             WHERE doc_id = $id AND (remote_updated_at IS NULL OR revision < $revision OR
                 (revision = $revision AND remote_updated_at <= $updated));
             """;
         command.Parameters.AddWithValue("$id", status.Id.ToString("D"));
         command.Parameters.AddWithValue("$state", status.State);
+        command.Parameters.AddWithValue("$error", (object?)status.ErrorCode ?? DBNull.Value);
+        command.Parameters.AddWithValue("$retryable", status.Retryable);
         command.Parameters.AddWithValue("$revision", status.Revision);
         command.Parameters.AddWithValue("$updated", Timestamp(status.UpdatedAt));
         command.ExecuteNonQuery();
+    }
+
+    public Guid? BeginAnalysisRetry(Guid documentId)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            UPDATE documents_local SET retry_request_id = COALESCE(retry_request_id, $request)
+            WHERE doc_id = $id AND cloud_state = 'failed' AND retryable = 1
+            RETURNING retry_request_id;
+            """;
+        command.Parameters.AddWithValue("$id", documentId.ToString("D"));
+        command.Parameters.AddWithValue("$request", Guid.NewGuid().ToString("D"));
+        return command.ExecuteScalar() is string request ? Guid.ParseExact(request, "D") : null;
     }
 
     public LocalDocument Relocate(LocalDocument document, ImportSource inspected)
