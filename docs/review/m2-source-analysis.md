@@ -26,7 +26,7 @@ python -m minghuo.worker --tesseract path/to/tesseract.exe
 | --- | --- |
 | AC-01 | 待验证。需要两个目标版本的已安装桌面应用以及焦点和窗口交互记录 |
 | AC-02 | Windows 桌面核心通过 HTTPS 导入普通 PDF、双语扫描 PDF 和 DOCX，并下载并验证索引。文件选择界面、浮层状态和选择阅读窗口待验证 |
-| AC-03 | 后端验证摘要错误和断流回滚、重传幂等、加密/空白 PDF 拒绝和 Worker 租约恢复。桌面错误与主动重试待验证 |
+| AC-03 | 后端验证摘要错误和断流回滚、重传幂等、加密/空白 PDF 拒绝和 Worker 租约恢复。桌面资料窗口已显示分析失败原因，可重试的失败保留原文档 ID 与重试请求。双 Windows 手工验收待完成 |
 | AC-04 至 AC-06 | 待验证。需要阅读器矩阵、桌面定位和真实模型讲解 |
 | AC-07 至 AC-08 | 已有解析器物理页和 DOCX 锚点测试。桌面出处预览与阅读位置保持待验证 |
 | AC-09 至 AC-11 | 待验证。需要桌面采集生命周期、本机历史与删除、真实网络轨迹 |
@@ -56,3 +56,9 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- --
 在资料窗口选中分析就绪的文档，点击「查看原文」并选择位置。PDF 按物理页显示，页标签单独标注。DOCX 按标题路径和段落号显示原文，长段落最多显示前 8192 字符。
 
 接口为 `GET /v1/documents/{docId}/anchors/{anchorId}/preview?revision=1`。服务核对安装实例、文档状态、修订版和索引位置。PDF 返回 PNG，DOCX 返回段落 JSON。响应禁止缓存，渲染前后均检查访问权限。客户端仅在打开预览时请求一个位置。
+
+## 分析重试
+
+资料窗口会显示分析失败的原因。解析超时、OCR 暂不可用或 Worker 重试用尽时，可选中文档并点击「重试分析」。服务复用已保存的原件。文档无效、加密、超限或原件校验异常时，窗口显示相应失败状态。
+
+API 使用 `POST /v1/documents/{docId}/retry` 和 JSON 字段 `requestId`。相同请求重放返回原响应，状态变化以文档查询为准。本地 SQLite 持久化未确认的请求 ID，程序重启后可继续使用。更新 API 前先运行 `alembic upgrade head`，客户端在打开资料库时更新本机 schema。

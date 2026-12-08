@@ -67,3 +67,13 @@ packages = Table(
     Column("schema_version", Integer, nullable=False),
     ForeignKeyConstraint(("install_id", "doc_id"), REF),
 )
+
+
+retry_receipts = Table(
+    "analysis_retry_receipts",
+    metadata,
+    *scope(),
+    Column("request_id", Uuid, primary_key=True),
+    Column("result", String(24), nullable=False),
+    ForeignKeyConstraint(("install_id", "doc_id"), REF, ondelete="CASCADE"),
+)

@@ -135,6 +135,35 @@ public partial class MainWindow : Window
         });
     }
 
+    private async void RetryAnalysisClick(object sender, RoutedEventArgs e)
+    {
+        if (Documents.SelectedItem is not DocumentRow { Document.State: "failed", Document.Retryable: true } row)
+            return;
+        await RunAsync(async token =>
+        {
+            var id = row.Document.Id;
+            var request = store!.BeginAnalysisRetry(id);
+            if (request is not Guid requestId)
+            {
+                Reload(id);
+                return;
+            }
+            await EnsureRegistered(token);
+            try
+            {
+                await client!.RetryAnalysisAsync(id, requestId, token);
+            }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
+            {
+                // Refresh state when another client has already advanced this document.
+            }
+            var current = await client!.GetStatusAsync(id, token);
+            store.SaveStatus(current);
+            Reload(id);
+            Message.Text = current.State == "failed" ? "分析仍处于失败状态，请稍后刷新。" : "";
+        });
+    }
+
     private async void PreviewClick(object sender, RoutedEventArgs e)
     {
         if (Documents.SelectedItem is not DocumentRow { Document.State: "ready" } row)
@@ -272,6 +301,8 @@ public partial class MainWindow : Window
         RefreshButton.IsEnabled = available;
         ResumeButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "awaiting_upload" };
+        RetryAnalysisButton.IsEnabled = available &&
+            Documents.SelectedItem is DocumentRow { Document.State: "failed", Document.Retryable: true };
         PreviewButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "ready" };
     }
@@ -294,7 +325,16 @@ public partial class MainWindow : Window
             "queued" => "排队中",
             "parsing" or "graphing" => "分析中",
             "ready" => "分析就绪",
-            "failed" => "分析失败",
+            "failed" => Document.ErrorCode switch
+            {
+                "ENCRYPTED_DOCUMENT" => "分析失败 · 文件已加密",
+                "INVALID_DOCUMENT" => "分析失败 · 无法解析文件",
+                "LIMIT_EXCEEDED" => "分析失败 · 超出处理上限",
+                "OCR_UNAVAILABLE" => "分析失败 · OCR 暂不可用",
+                "PARSER_TIMEOUT" or "ANALYSIS_RETRY_EXHAUSTED" => "分析失败 · 处理超时",
+                "DIGEST_MISMATCH" => "分析失败 · 原件校验异常",
+                _ => "分析失败"
+            },
             "deleting" => "删除中",
             "deleted" => "已删除",
             _ => "状态未知"

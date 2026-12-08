@@ -21,6 +21,9 @@ from sqlalchemy.dialects.postgresql import insert
 from .registry import metadata
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
+RETRYABLE_ANALYSIS_ERRORS = frozenset(
+    ("PARSER_TIMEOUT", "OCR_UNAVAILABLE", "ANALYSIS_RETRY_EXHAUSTED")
+)
 documents = Table(
     "documents",
     metadata,
@@ -147,7 +150,8 @@ def summary(row):
         "revision": row["revision"],
         "errorCode": row["error_code"],
         "warnings": [],
-        "retryable": False,
+        "retryable": row["state"] == "failed"
+        and row["error_code"] in RETRYABLE_ANALYSIS_ERRORS,
         "updatedAt": row["updated_at"]
         .astimezone(UTC)
         .isoformat()
