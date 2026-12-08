@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-当前阶段建立仓库与协作结构。客户端、后端和 CI 将随里程碑加入。下一阶段是 M0 技术验证，验证 Windows 单窗口采集、OCR、PDF/DOCX 解析和模型结构化输出。
+当前处于 M0 技术验证阶段。可通过命令行验证 PDF/DOCX 解析和物理页预览。M0 还包含 Windows 单窗口采集、OCR 和模型结构化输出验证。
 
 ## 项目文档
 
@@ -20,7 +20,15 @@
 | 后端 | Linux x64、Python 3.12、FastAPI、PostgreSQL 16、Docker Compose |
 | OCR 与模型 | Tesseract 5（简体中文与英文）、自托管 Ollama |
 
-当前仓库只有文档和协作配置，尚无可运行的应用构建或测试入口。应用入口落地后，在仓库根目录按开发与审核规范第 11 节还原锁定依赖。桌面端使用 `dotnet build Minghuo.sln` 和 `dotnet test Minghuo.sln`，后端使用 `python -m ruff check backend` 和 `python -m pytest backend/tests`。完整参数、集成测试和发布验收见该规范。
+从仓库根目录安装已锁定的解析器依赖并运行检查。
+
+~~~powershell
+python -m pip install --require-hashes -r backend/requirements-dev.lock
+python -m ruff check backend
+python -m pytest backend/tests -q
+~~~
+
+解析命令、样本说明和验证范围见 [M0 文档解析验证](docs/review/m0-document-parser.md)。完整软件的构建、集成测试和发布验收见开发与审核规范第 11 节。
 
 ## 协作
 
