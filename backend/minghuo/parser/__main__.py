@@ -80,8 +80,11 @@ def main() -> int:
         parser.error("PDF options require the pdf format.")
 
     try:
-        with args.source.open("rb") as stream:
-            source = stream.read(MAX_SOURCE_BYTES + 1)
+        if args.source == Path("-"):
+            source = sys.stdin.buffer.read(MAX_SOURCE_BYTES + 1)
+        else:
+            with args.source.open("rb") as stream:
+                source = stream.read(MAX_SOURCE_BYTES + 1)
         if len(source) > MAX_SOURCE_BYTES:
             raise ParseError("LIMIT_EXCEEDED")
         if args.file_page is not None:

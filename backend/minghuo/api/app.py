@@ -11,9 +11,11 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from . import documents as docs
 from .registry import Registry
+from .transfer import TransferError, read_index, receive
 
 HEX_SECRET = re.compile(r"[a-f0-9]{64}")
 
@@ -153,6 +155,8 @@ def create_app() -> FastAPI:
 
         try:
             return await run_in_threadpool(perform)
+        except TransferError as exc:
+            return problem(request, exc.status, exc.code, "Document request failed")
         except SQLAlchemyError:
             return problem(
                 request, 503, "SERVICE_UNAVAILABLE", "Service unavailable", True
@@ -232,6 +236,85 @@ def create_app() -> FastAPI:
             ):
                 return Response(status_code=304, headers=headers)
             return JSONResponse(value, headers=headers)
+
+        return await document_operation(request, operation)
+
+    @app.put("/v1/documents/{doc_id}/source")
+    async def upload_source(request: Request, doc_id: str):
+        authorization = credentials(request)
+        if authorization is None:
+            return problem(request, 401, "INVALID_CREDENTIALS", "Invalid credentials")
+        key = parse_id(doc_id)
+        lengths = request.headers.getlist("content-length")
+        digests = request.headers.getlist("x-content-sha256")
+        stream = request.stream()
+
+        def perform():
+            install_id, secret = authorization
+            if not registry.authenticate(install_id, secret):
+                raise TransferError(401, "INVALID_CREDENTIALS")
+            if key is None:
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            if len(lengths) != 1 or re.fullmatch(r"[0-9]{1,12}", lengths[0]) is None:
+                raise TransferError(411, "CONTENT_LENGTH_REQUIRED")
+            length = int(lengths[0])
+            if not 1 <= length <= docs.MAX_FILE_BYTES:
+                raise TransferError(413, "LIMIT_EXCEEDED")
+            if len(digests) != 1 or HEX_SECRET.fullmatch(digests[0]) is None:
+                raise TransferError(422, "DIGEST_MISMATCH")
+            with engine.begin() as db:
+                return receive(db, install_id, key, length, digests[0], stream)
+
+        try:
+            status, state = await run_in_threadpool(perform)
+        except TransferError as exc:
+            return problem(
+                request,
+                exc.status,
+                exc.code,
+                "Upload rejected",
+                retryable=exc.code == "REQUEST_IN_PROGRESS",
+            )
+        except (TimeoutError, ClientDisconnect):
+            return problem(
+                request, 408, "UPLOAD_INTERRUPTED", "Upload interrupted", True
+            )
+        except SQLAlchemyError as exc:
+            if getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03":
+                return problem(
+                    request, 409, "REQUEST_IN_PROGRESS", "Upload in progress", True
+                )
+            return problem(
+                request, 503, "SERVICE_UNAVAILABLE", "Service unavailable", True
+            )
+        return JSONResponse(
+            {"state": state},
+            status_code=status,
+            headers={"ETag": '"' + digests[0] + '"'},
+        )
+
+    @app.get("/v1/documents/{doc_id}/index")
+    async def document_index(request: Request, doc_id: str):
+        key = parse_id(doc_id)
+        value = request.query_params.get("revision", "")
+        revision = int(value) if re.fullmatch(r"[1-9][0-9]{0,8}", value) else None
+
+        def operation(db, install_id):
+            if key is None:
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            if revision is None:
+                raise TransferError(422, "INVALID_REVISION")
+            package = read_index(db, install_id, key, revision)
+            tag = '"' + package["digest"] + '"'
+            headers = {"ETag": tag, "X-Index-SHA256": package["digest"]}
+            if any(
+                candidate.strip().removeprefix("W/") in ("*", tag)
+                for candidate in request.headers.get("if-none-match", "").split(",")
+            ):
+                return Response(status_code=304, headers=headers)
+            return Response(
+                package["payload"], media_type="application/gzip", headers=headers
+            )
 
         return await document_operation(request, operation)
 
