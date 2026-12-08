@@ -1,6 +1,10 @@
+import gzip
+import io
+import json
 import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,10 +12,15 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import create_engine, func, make_url, select, text
+from starlette.requests import ClientDisconnect
+from test_parser import docx_bytes, pdf_bytes
 
 from minghuo.api.app import create_app, database_url, load_pepper
+from minghuo.api.pipeline_storage import jobs, source_parts
 from minghuo.api.registry import Registry, installations
+from minghuo.worker.analysis import claim, finish, run_one
 
 
 @pytest.fixture
@@ -203,4 +212,141 @@ def test_document_reservation_is_scoped_and_idempotent(registry_db):
         assert (
             client.get(path, headers=headers(first, secrets.token_hex(32))).status_code
             == 401
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "source"),
+    [
+        ("pdf", pdf_bytes()),
+        ("pdf", None),
+        (
+            "docx",
+            docx_bytes(
+                "<w:p><w:r><w:t>学习资料 Example</w:t></w:r></w:p>",
+                {"word/unused.bin": b"z" * (2 * 1024 * 1024)},
+            ),
+        ),
+    ],
+)
+def test_upload_and_background_index(registry_db, kind, source):
+    if source is None:
+        font_path = os.environ.get("MINGHUO_TEST_OCR_FONT")
+        if not font_path or not os.environ.get("MINGHUO_TEST_TESSERACT"):
+            pytest.skip("Real Tesseract and a CJK font are required")
+        with Image.new("RGB", (1700, 1000), "white") as image:
+            ImageDraw.Draw(image).multiline_text(
+                (100, 150),
+                "Synthetic reading example\n明惑中文识别测试",
+                fill="black",
+                font=ImageFont.truetype(font_path, 64),
+                spacing=60,
+            )
+            result = io.BytesIO()
+            image.save(result, "PDF", resolution=200)
+        source = result.getvalue()
+    install_id, other_id, doc_id = uuid4(), uuid4(), uuid4()
+    auth = headers(install_id, secrets.token_hex(32))
+    outsider = headers(other_id, secrets.token_hex(32))
+    path = f"/v1/documents/{doc_id}"
+    source_digest = sha256(source).hexdigest()
+    upload_headers = dict(auth, **{"X-Content-SHA256": source_digest})
+    metadata = {
+        "displayName": f"fixture.{kind}",
+        "format": kind,
+        "sizeBytes": len(source),
+        "sha256": source_digest,
+        "consentVersion": "v1",
+    }
+    with TestClient(create_app()) as client:
+        assert (
+            client.put(f"/v1/installations/{install_id}", headers=auth).status_code
+            == 201
+        )
+        assert (
+            client.put(f"/v1/installations/{other_id}", headers=outsider).status_code
+            == 201
+        )
+        assert client.put(path, headers=auth, json=metadata).status_code == 201
+        assert client.get(path + "/index?revision=1", headers=auth).status_code == 409
+        bad = source[:-1] + bytes([source[-1] ^ 1])
+        assert (
+            client.put(
+                path + "/source", headers=upload_headers, content=bad
+            ).status_code
+            == 422
+        )
+        with registry_db.connect() as db:
+            assert db.scalar(select(func.count()).select_from(source_parts)) == 0
+            assert db.scalar(select(func.count()).select_from(jobs)) == 0
+        assert (
+            client.put(
+                path + "/source",
+                headers=dict(outsider, **{"X-Content-SHA256": source_digest}),
+                content=source,
+            ).status_code
+            == 404
+        )
+
+        def interrupted():
+            yield source[: min(len(source) - 1, 1048576)]
+            raise ClientDisconnect
+
+        truncated = client.put(
+            path + "/source",
+            headers=dict(upload_headers, **{"Content-Length": str(len(source))}),
+            content=interrupted(),
+        )
+        assert truncated.status_code == 408
+        with registry_db.connect() as db:
+            assert db.scalar(select(func.count()).select_from(source_parts)) == 0
+            assert db.scalar(select(func.count()).select_from(jobs)) == 0
+
+        chunks = (source[i : i + 16384] for i in range(0, len(source), 16384))
+        streamed = dict(upload_headers, **{"Content-Length": str(len(source))})
+        first = client.put(path + "/source", headers=streamed, content=chunks)
+        assert first.status_code == 202, first.content
+        assert (
+            client.put(
+                path + "/source", headers=upload_headers, content=source
+            ).status_code
+            == 200
+        )
+        assert client.get(path, headers=auth).json()["state"] == "queued"
+        with registry_db.connect() as db:
+            assert (
+                db.scalar(select(func.count()).select_from(source_parts))
+                == (len(source) + 1048575) // 1048576
+            )
+            assert db.scalar(select(func.count()).select_from(jobs)) == 1
+
+        first_claim = claim(registry_db)
+        assert first_claim is not None
+        assert claim(registry_db) is None
+        with registry_db.begin() as db:
+            db.execute(jobs.update().values(lease_until=func.now()))
+        assert run_one(registry_db, os.environ.get("MINGHUO_TEST_TESSERACT"))
+        assert not finish(
+            registry_db, first_claim, package=(b"stale", source_digest, 5)
+        )
+
+        response = client.get(path + "/index?revision=1", headers=auth)
+        assert response.status_code == 200, response.content
+        raw = gzip.decompress(response.content)
+        assert response.headers["X-Index-SHA256"] == sha256(raw).hexdigest()
+        index = json.loads(raw)
+        assert index["docId"] == str(doc_id)
+        assert index["revision"] == 1
+        assert index["postings"]
+        assert client.get(path, headers=auth).json()["state"] == "ready"
+        assert (
+            client.get(path + "/index?revision=1", headers=outsider).status_code == 404
+        )
+        assert client.get(path + "/index?revision=2", headers=auth).status_code == 409
+        assert (
+            client.get(
+                path + "/index?revision=1",
+                headers=dict(auth, **{"If-None-Match": response.headers["ETag"]}),
+            ).status_code
+            == 304
         )

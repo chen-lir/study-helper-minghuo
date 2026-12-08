@@ -1,8 +1,11 @@
 from alembic import context
 from sqlalchemy import create_engine
 
+from minghuo.api import documents, pipeline_storage
 from minghuo.api.app import database_url
-from minghuo.api.documents import metadata
+
+metadata = documents.metadata
+assert pipeline_storage.metadata is metadata
 
 if context.is_offline_mode():
     context.configure(url=database_url(), target_metadata=metadata, literal_binds=True)
