@@ -38,15 +38,20 @@ public sealed class InstallationIdentity
 
     public async Task RegisterAsync(HttpClient client, Uri service, CancellationToken cancellationToken = default)
     {
-        if (!service.IsAbsoluteUri || service.Scheme != Uri.UriSchemeHttps || service.UserInfo.Length != 0)
-            throw new ArgumentException("An HTTPS service origin is required.", nameof(service));
-
-        using var request = new HttpRequestMessage(HttpMethod.Put, new Uri(service, $"/v1/installations/{Id:D}"));
-        request.Headers.Add("X-Installation-Id", Id.ToString("D"));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+        using var request = CreateRequest(service, HttpMethod.Put, $"/v1/installations/{Id:D}");
         using var reply = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (reply.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Created))
             throw new HttpRequestException("Installation registration failed.", null, reply.StatusCode);
+    }
+
+    internal HttpRequestMessage CreateRequest(Uri service, HttpMethod method, string path)
+    {
+        if (!service.IsAbsoluteUri || service.Scheme != Uri.UriSchemeHttps || service.UserInfo.Length != 0)
+            throw new ArgumentException("An HTTPS service origin is required.", nameof(service));
+        var request = new HttpRequestMessage(method, new Uri(service, path));
+        request.Headers.Add("X-Installation-Id", Id.ToString("D"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+        return request;
     }
 
     private static InstallationIdentity Load(string path)

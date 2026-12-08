@@ -25,7 +25,7 @@ python -m minghuo.worker --tesseract path/to/tesseract.exe
 | 条目 | 当前证据及剩余条件 |
 | --- | --- |
 | AC-01 | 待验证。需要两个目标版本的已安装桌面应用以及焦点和窗口交互记录 |
-| AC-02 | 后端通过普通 PDF、双语扫描 PDF 和 DOCX 上传至可下载索引。桌面导入、浮层状态和选择阅读窗口待验证 |
+| AC-02 | Windows 桌面核心通过 HTTPS 导入普通 PDF、双语扫描 PDF 和 DOCX，并下载并验证索引。文件选择界面、浮层状态和选择阅读窗口待验证 |
 | AC-03 | 后端验证摘要错误和断流回滚、重传幂等、加密/空白 PDF 拒绝和 Worker 租约恢复。桌面错误与主动重试待验证 |
 | AC-04 至 AC-06 | 待验证。需要阅读器矩阵、桌面定位和真实模型讲解 |
 | AC-07 至 AC-08 | 已有解析器物理页和 DOCX 锚点测试。桌面出处预览与阅读位置保持待验证 |
@@ -34,3 +34,19 @@ python -m minghuo.worker --tesseract path/to/tesseract.exe
 测试使用 Windows 11、Python 3.12、PostgreSQL 16.16、Tesseract 5.4.0 及合成样本。配置 `MINGHUO_TEST_DATABASE_URL`、`MINGHUO_TEST_TESSERACT`、`MINGHUO_TEST_OCR_FONT` 和语言数据目录后运行 `python -m pytest backend/tests -q`。
 
 当前 Worker 发布用于定位的文本索引。生产知识图谱、模型质量验收、容器级解析隔离和安装包签名尚待完成。首版发布条件尚未达成。
+
+## Windows 导入客户端
+
+桌面核心的 `DocumentImportClient.InspectAsync` 在本机校验格式、大小与 SHA-256，供界面展示待上传的文件。界面获得同意后，可使用持久化的文档 ID 调用 `ImportAsync`。上传前重新核对文件内容。重试沿用相同文档 ID，已排队的文档会返回当前状态。下载索引时验证解压大小、SHA-256、文档与修订版及引用结构。
+
+~~~powershell
+dotnet restore Minghuo.sln --locked-mode
+dotnet build Minghuo.sln -c Release --no-restore
+dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- artifacts/desktop-check
+~~~
+
+联调验证需要回环 HTTPS API、后台 Worker、独立 PostgreSQL 16 测试库及合成文档。把测试证书和样本路径传给同一程序。联调用证书验证仅用于测试程序。
+
+~~~powershell
+dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- --live artifacts/desktop-check https://127.0.0.1:8443 artifacts/test-cert.pem artifacts/synthetic.pdf
+~~~

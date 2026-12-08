@@ -1,6 +1,12 @@
 using System.Net;
 using Minghuo.Desktop.Core;
 
+if (args is [ "--live", _, _, _, _ ])
+{
+    await LiveImportSmoke.RunAsync(args);
+    return;
+}
+
 if (args.Length != 1)
     throw new ArgumentException("Provide a directory for synthetic test artifacts.");
 
@@ -37,7 +43,8 @@ catch (System.Security.Cryptography.CryptographicException)
     if (!damaged.SequenceEqual(File.ReadAllBytes(damagedPath)))
         throw new InvalidOperationException("Invalid protected data was overwritten.");
 }
-Console.WriteLine("Installation identity checks passed.");
+await ImportSmoke.RunAsync(loaded, args[0]);
+Console.WriteLine("Installation identity and document import checks passed.");
 
 sealed class RegistrationHandler(Guid id) : HttpMessageHandler
 {
