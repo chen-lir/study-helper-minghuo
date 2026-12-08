@@ -1,14 +1,18 @@
+import json
 import os
 import re
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy import create_engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
+from . import documents as docs
 from .registry import Registry
 
 HEX_SECRET = re.compile(r"[a-f0-9]{64}")
@@ -31,19 +35,26 @@ def load_pepper() -> bytes:
     return bytes.fromhex(value)
 
 
-def credentials(request: Request, path_id: str) -> tuple[UUID, bytes] | None:
+def parse_id(value: str) -> UUID | None:
+    try:
+        identifier = UUID(value)
+    except ValueError:
+        return None
+    return identifier if str(identifier) == value and identifier.int else None
+
+
+def credentials(
+    request: Request, path_id: str | None = None
+) -> tuple[UUID, bytes] | None:
     ids = request.headers.getlist("x-installation-id")
     auth = request.headers.getlist("authorization")
-    if ids != [path_id] or len(auth) != 1:
+    if len(ids) != 1 or len(auth) != 1 or (path_id is not None and ids[0] != path_id):
         return None
     scheme, _, value = auth[0].partition(" ")
     if scheme.casefold() != "bearer" or HEX_SECRET.fullmatch(value) is None:
         return None
-    try:
-        install_id = UUID(path_id)
-    except ValueError:
-        return None
-    if str(install_id) != path_id or install_id.int == 0:
+    install_id = parse_id(ids[0])
+    if install_id is None:
         return None
     return install_id, bytes.fromhex(value)
 
@@ -100,6 +111,8 @@ def create_app() -> FastAPI:
     def ready():
         try:
             registry.ready()
+            with engine.connect() as db:
+                db.execute(docs.documents.select().limit(0))
         except SQLAlchemyError:
             return Response(status_code=503)
         return Response(status_code=200)
@@ -123,5 +136,103 @@ def create_app() -> FastAPI:
         if status == 401:
             return problem(request, 401, "INVALID_CREDENTIALS", "Invalid credentials")
         return Response(status_code=status)
+
+    async def document_operation(request: Request, operation):
+        authorization = credentials(request)
+        if authorization is None:
+            return problem(request, 401, "INVALID_CREDENTIALS", "Invalid credentials")
+
+        def perform():
+            install_id, secret = authorization
+            with engine.begin() as db:
+                if not registry.authenticate_in_transaction(db, install_id, secret):
+                    return problem(
+                        request, 401, "INVALID_CREDENTIALS", "Invalid credentials"
+                    )
+                return operation(db, install_id)
+
+        try:
+            return await run_in_threadpool(perform)
+        except SQLAlchemyError:
+            return problem(
+                request, 503, "SERVICE_UNAVAILABLE", "Service unavailable", True
+            )
+
+    @app.put("/v1/documents/{doc_id}")
+    async def reserve(request: Request, doc_id: str):
+        key = parse_id(doc_id)
+        body = bytearray()
+        oversized = False
+        if credentials(request) is not None and key is not None:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 256 * 1024:
+                    oversized = True
+                    break
+                body.extend(chunk)
+
+        def operation(db, install_id):
+            if key is None:
+                return problem(request, 404, "DOCUMENT_NOT_FOUND", "Document not found")
+            if oversized:
+                return problem(request, 413, "LIMIT_EXCEEDED", "Request body too large")
+            try:
+                reservation = docs.Reservation.model_validate_json(body)
+            except ValidationError:
+                return problem(
+                    request,
+                    422,
+                    "INVALID_DOCUMENT_METADATA",
+                    "Invalid document metadata",
+                )
+            status, value = docs.reserve_document(db, install_id, key, reservation)
+            if status == 409:
+                return problem(
+                    request, 409, "REPLAY_MISMATCH", "Reservation metadata differs"
+                )
+            return JSONResponse(value, status_code=status)
+
+        return await document_operation(request, operation)
+
+    @app.get("/v1/documents")
+    async def list_reserved(request: Request):
+        limit = request.query_params.get("limit", "50")
+        cursor = request.query_params.get("cursor")
+        after = parse_id(cursor) if cursor is not None else None
+
+        def operation(db, install_id):
+            if (
+                re.fullmatch(r"[0-9]{1,2}", limit) is None
+                or not 1 <= int(limit) <= 50
+                or (cursor is not None and after is None)
+            ):
+                return problem(request, 422, "INVALID_PAGINATION", "Invalid pagination")
+            return JSONResponse(docs.list_documents(db, install_id, int(limit), after))
+
+        return await document_operation(request, operation)
+
+    @app.get("/v1/documents/{doc_id}")
+    async def get_reserved(request: Request, doc_id: str):
+        key = parse_id(doc_id)
+
+        def operation(db, install_id):
+            row = docs.get_document(db, install_id, key) if key is not None else None
+            if row is None:
+                return problem(request, 404, "DOCUMENT_NOT_FOUND", "Document not found")
+            value = docs.summary(row)
+            tag = (
+                '"'
+                + sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+                + '"'
+            )
+            candidates = request.headers.get("if-none-match", "").split(",")
+            headers = {"ETag": tag}
+            if any(
+                candidate.strip().removeprefix("W/") in ("*", tag)
+                for candidate in candidates
+            ):
+                return Response(status_code=304, headers=headers)
+            return JSONResponse(value, headers=headers)
+
+        return await document_operation(request, operation)
 
     return app

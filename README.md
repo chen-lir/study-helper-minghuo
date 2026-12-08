@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-已提供 M0 的文档解析、预览和模型协议验证工具。M1 已开始实现后端骨架，包含 PostgreSQL 安装实例注册和健康检查。
+已提供 M0 的文档解析、预览和模型协议验证工具。可使用 PostgreSQL 完成安装实例注册、健康检查，以及 M2 的文档预留和状态查询。
 
 ## 项目文档
 
@@ -28,7 +28,7 @@ python -m ruff check backend
 python -m pytest backend/tests -q
 ~~~
 
-解析命令、样本说明和验证范围见 [M0 文档解析验证](docs/review/m0-document-parser.md)。后端注册、迁移与数据库测试见 [M1 安装实例注册验证](docs/review/m1-installation-registry.md)。完整软件的构建、集成测试和发布验收见开发与审核规范第 11 节。
+解析命令、样本说明和验证范围见 [M0 文档解析验证](docs/review/m0-document-parser.md)。后端注册、迁移与数据库测试见 [M1 安装实例注册验证](docs/review/m1-installation-registry.md)。文档接口和验证范围见 [M2 文档预留验证](docs/review/m2-document-reservations.md)。完整软件的构建、集成测试和发布验收见开发与审核规范第 11 节。
 
 ## 协作
 
