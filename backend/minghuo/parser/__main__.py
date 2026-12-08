@@ -75,7 +75,12 @@ def main() -> int:
     parser.add_argument(
         "--tesseract", type=Path, help="Path to the local Tesseract executable."
     )
+    parser.add_argument(
+        "--paragraph", type=int, help="Write a DOCX paragraph preview as JSON."
+    )
     args = parser.parse_args()
+    if args.format != "docx" and args.paragraph is not None:
+        parser.error("Paragraph previews require the docx format.")
     if args.format == "docx" and (args.file_page is not None or args.tesseract):
         parser.error("PDF options require the pdf format.")
 
@@ -95,6 +100,24 @@ def main() -> int:
         extracted = (
             extract_pdf(source, ocr) if args.format == "pdf" else extract_docx(source)
         )
+        if args.paragraph is not None:
+            if not 1 <= args.paragraph <= len(extracted.anchors):
+                raise ParseError("INVALID_DOCUMENT")
+            anchor = extracted.anchors[args.paragraph - 1]
+            chunks = (
+                span.text for span in extracted.spans if span.anchorId == anchor.id
+            )
+            text = "\n".join(chunks)
+            preview = {
+                "paragraphOrdinal": anchor.paragraphOrdinal,
+                "sectionPath": anchor.sectionPath,
+                "text": text[:8192],
+                "truncated": len(text) > 8192,
+            }
+            sys.stdout.buffer.write(
+                json.dumps(preview, ensure_ascii=False).encode("utf-8")
+            )
+            return 0
         response = {
             "anchors": [asdict(anchor) for anchor in extracted.anchors],
             "spans": [asdict(span) for span in extracted.spans],

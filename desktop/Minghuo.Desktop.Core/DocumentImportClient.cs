@@ -1,9 +1,11 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Minghuo.Desktop.Core;
 
@@ -31,6 +33,11 @@ public sealed class DocumentSourceChangedException() : IOException("The selected
 
 public sealed record DocumentStatus(
     Guid Id, string DisplayName, string Format, string State, string Stage, int Revision, DateTimeOffset UpdatedAt);
+
+public abstract record SourcePreview;
+public sealed record PdfPagePreview(byte[] Png) : SourcePreview;
+public sealed record ParagraphPreview(int ParagraphOrdinal, string[] SectionPath, string Text, bool Truncated)
+    : SourcePreview;
 
 public sealed class DocumentImportClient : IDisposable
 {
@@ -167,6 +174,46 @@ public sealed class DocumentImportClient : IDisposable
 
         using var json = await JsonDocument.ParseAsync(payload, cancellationToken: deadline.Token);
         return VerifiedDocumentIndex.Parse(json.RootElement, documentId, revision);
+    }
+
+    public async Task<SourcePreview> GetPreviewAsync(
+        Guid documentId, int revision, string anchorId, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(revision);
+        ArgumentException.ThrowIfNullOrWhiteSpace(anchorId);
+        if (!Regex.IsMatch(anchorId, @"\A(?:page|paragraph)-[1-9][0-9]{0,5}\z", RegexOptions.CultureInvariant))
+            throw new ArgumentException("Invalid anchor identifier.", nameof(anchorId));
+
+        var path = FormattableString.Invariant(
+            $"{DocumentPath(documentId)}/anchors/{Uri.EscapeDataString(anchorId)}/preview?revision={revision}");
+        using var request = identity.CreateRequest(service, HttpMethod.Get, path);
+        using var deadline = Deadline(cancellationToken, TimeSpan.FromSeconds(20));
+        using var reply = await SendAsync(request, deadline.Token);
+        var mediaType = reply.Content.Headers.ContentType?.MediaType;
+        await using var stream = await reply.Content.ReadAsStreamAsync(deadline.Token);
+        if (mediaType == "image/png" && anchorId.StartsWith("page-", StringComparison.Ordinal))
+        {
+            using var payload = await ReadBoundedAsync(stream, 16 * 1024 * 1024, deadline.Token);
+            return ValidatePng(payload.ToArray());
+        }
+        if (mediaType != "application/json")
+            throw new InvalidDataException("The server returned an unsupported preview.");
+        using var json = await ReadBoundedAsync(stream, 256 * 1024, deadline.Token);
+        var preview = await JsonSerializer.DeserializeAsync<ParagraphPreview>(json, JsonOptions, deadline.Token);
+        if (preview is null || preview.ParagraphOrdinal < 1 || preview.Text is null || preview.SectionPath is null ||
+            !string.Equals(anchorId, FormattableString.Invariant($"paragraph-{preview.ParagraphOrdinal}"), StringComparison.Ordinal))
+            throw new InvalidDataException("The server returned an invalid paragraph preview.");
+        return preview;
+    }
+
+    private static PdfPagePreview ValidatePng(byte[] payload)
+    {
+        if (payload.Length < 33 || !payload.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
+            !payload.AsSpan(12, 4).SequenceEqual("IHDR"u8) ||
+            BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(16, 4)) is < 1 or > 1600 ||
+            BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(20, 4)) is < 1 or > 1600)
+            throw new InvalidDataException("The server returned an invalid PDF page image.");
+        return new PdfPagePreview(payload);
     }
 
     private async Task<HttpResponseMessage> SendAsync(

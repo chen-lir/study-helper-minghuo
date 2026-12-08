@@ -350,3 +350,35 @@ def test_upload_and_background_index(registry_db, kind, source):
             ).status_code
             == 304
         )
+
+        anchor = index["anchors"][0]
+        assert "anchorText" not in anchor
+        route = path + f"/anchors/{anchor['id']}/preview"
+        assert client.get(route + "?revision=2", headers=auth).status_code == 409
+        assert client.get(route + "?revision=1", headers=outsider).status_code == 404
+        assert (
+            client.get(
+                path + "/anchors/page-999/preview?revision=1", headers=auth
+            ).status_code
+            == 404
+        )
+        preview = client.get(route + "?revision=1", headers=auth)
+        assert preview.status_code == 200, preview.content
+        assert preview.headers["Cache-Control"] == "no-store"
+        assert preview.headers["X-Content-Type-Options"] == "nosniff"
+        if kind == "pdf":
+            assert preview.headers["Content-Type"] == "image/png"
+            with Image.open(io.BytesIO(preview.content)) as image:
+                assert max(image.size) == 1600
+        else:
+            assert preview.json()["paragraphOrdinal"] == 1
+            assert preview.json()["text"] == "学习资料 Example"
+            assert preview.json()["truncated"] is False
+
+        with registry_db.begin() as db:
+            db.execute(
+                installations.update()
+                .where(installations.c.install_id == install_id)
+                .values(revoked_at=func.now())
+            )
+        assert client.get(route + "?revision=1", headers=auth).status_code == 401

@@ -42,6 +42,11 @@ internal static class LiveImportSmoke
         var index = await importer.GetIndexAsync(id, status.Revision, time.Token);
         if (index.DocumentId != id || index.Payload.GetProperty("spans").GetArrayLength() == 0)
             throw new InvalidOperationException("The live document index is invalid.");
-        Console.WriteLine("Live HTTPS document import and index checks passed.");
+        var anchor = index.Payload.GetProperty("anchors")[0].GetProperty("id").GetString()!;
+        var preview = await importer.GetPreviewAsync(id, status.Revision, anchor, time.Token);
+        if (document.Format == "pdf" && preview is not PdfPagePreview { Png.Length: > 0 } ||
+            document.Format == "docx" && preview is not ParagraphPreview { Text.Length: > 0 })
+            throw new InvalidOperationException("The live source preview is invalid.");
+        Console.WriteLine("Live HTTPS document import, index, and source preview checks passed.");
     }
 }

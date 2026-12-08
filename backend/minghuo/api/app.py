@@ -3,6 +3,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 from hashlib import sha256
+from threading import BoundedSemaphore
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request, Response
@@ -14,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from . import documents as docs
+from .preview import preview_anchor, render_preview
 from .registry import Registry
 from .transfer import TransferError, read_index, receive
 
@@ -87,6 +89,7 @@ def create_app() -> FastAPI:
         connect_args={"connect_timeout": 3},
     )
     registry = Registry(engine, pepper)
+    previews = BoundedSemaphore(2)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -317,5 +320,64 @@ def create_app() -> FastAPI:
             )
 
         return await document_operation(request, operation)
+
+    @app.get("/v1/documents/{doc_id}/anchors/{anchor_id}/preview")
+    async def document_preview(request: Request, doc_id: str, anchor_id: str):
+        authorization = credentials(request)
+        key = parse_id(doc_id)
+        requested = request.query_params.get("revision", "")
+        revision = (
+            int(requested) if re.fullmatch(r"[1-9][0-9]{0,8}", requested) else None
+        )
+
+        def perform():
+            if authorization is None:
+                raise TransferError(401, "INVALID_CREDENTIALS")
+            install_id, secret = authorization
+            if not previews.acquire(blocking=False):
+                raise TransferError(503, "PARSER_UNAVAILABLE")
+            try:
+                with engine.begin() as db:
+                    if not registry.authenticate_in_transaction(db, install_id, secret):
+                        raise TransferError(401, "INVALID_CREDENTIALS")
+                    if (
+                        key is None
+                        or re.fullmatch(r"(page|paragraph)-[1-9][0-9]{0,5}", anchor_id)
+                        is None
+                    ):
+                        raise TransferError(404, "ANCHOR_NOT_FOUND")
+                    if revision is None:
+                        raise TransferError(422, "INVALID_REVISION")
+                    source = preview_anchor(db, install_id, key, revision, anchor_id)
+
+                media_type, payload = render_preview(*source)
+                with engine.begin() as db:
+                    if not registry.authenticate_in_transaction(db, install_id, secret):
+                        raise TransferError(401, "INVALID_CREDENTIALS")
+                    document = docs.get_document(db, install_id, key)
+                    if document is None:
+                        raise TransferError(404, "DOCUMENT_NOT_FOUND")
+                    if document["state"] == "deleted":
+                        raise TransferError(410, "DOCUMENT_DELETED")
+                    if document["state"] != "ready" or document["revision"] != revision:
+                        raise TransferError(409, "STALE_REVISION")
+                return Response(
+                    payload,
+                    media_type=media_type,
+                    headers={"X-Content-Type-Options": "nosniff"},
+                )
+            finally:
+                previews.release()
+
+        try:
+            return await run_in_threadpool(perform)
+        except TransferError as exc:
+            return problem(
+                request, exc.status, exc.code, "Preview unavailable", exc.status == 503
+            )
+        except SQLAlchemyError:
+            return problem(
+                request, 503, "SERVICE_UNAVAILABLE", "Preview unavailable", True
+            )
 
     return app

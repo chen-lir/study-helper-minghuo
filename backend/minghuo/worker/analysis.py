@@ -15,9 +15,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from minghuo.api.documents import documents
-from minghuo.api.pipeline_storage import jobs, packages, source_parts
+from minghuo.api.pipeline_storage import jobs, packages
 from minghuo.api.registry import installations
-from minghuo.api.transfer import scope
+from minghuo.api.transfer import TransferError, assemble_source, scope
+from minghuo.parser.process import parser_environment
 
 logger = logging.getLogger(__name__)
 
@@ -176,25 +177,10 @@ def load_source(engine, key):
     _, document = filters(key)
     with engine.connect() as db:
         doc = db.execute(select(documents).where(document)).mappings().one()
-        parts = db.execute(
-            select(source_parts.c.part_no, source_parts.c.bytes)
-            .where(scope(source_parts, key["install_id"], key["doc_id"]))
-            .order_by(source_parts.c.part_no)
-        )
-        source = bytearray()
-        for ordinal, row in enumerate(parts):
-            if (
-                row.part_no != ordinal
-                or len(source) + len(row.bytes) > doc["validated_upload_size"]
-            ):
-                raise AnalysisError("DIGEST_MISMATCH")
-            source.extend(row.bytes)
-    if (
-        len(source) != doc["validated_upload_size"]
-        or sha256(source).hexdigest() != doc["sha256"]
-    ):
-        raise AnalysisError("DIGEST_MISMATCH")
-    return doc["format"], bytes(source)
+        try:
+            return doc["format"], assemble_source(db, doc)
+        except TransferError as exc:
+            raise AnalysisError("DIGEST_MISMATCH") from exc
 
 
 def parse(source_format, source, tesseract):
@@ -208,6 +194,7 @@ def parse(source_format, source, tesseract):
             input=source,
             capture_output=True,
             cwd=PARSE_ROOT,
+            env=parser_environment(),
             timeout=900,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

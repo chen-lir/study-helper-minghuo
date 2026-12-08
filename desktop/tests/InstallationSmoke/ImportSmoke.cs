@@ -31,6 +31,13 @@ internal static class ImportSmoke
         if (index.DocumentId != docId || index.Revision != 1)
             throw new InvalidOperationException("The downloaded index has the wrong identity.");
 
+        var preview = await importer.GetPreviewAsync(docId, 1, "paragraph-1");
+        if (preview is not ParagraphPreview { Text: "Synthetic original", ParagraphOrdinal: 1 })
+            throw new InvalidOperationException("The source paragraph was not validated.");
+        handler.WrongParagraph = true;
+        await MustReject(() => importer.GetPreviewAsync(docId, 1, "paragraph-1"));
+        handler.WrongParagraph = false;
+
         handler.CorruptDigest = true;
         await MustReject(() => importer.GetIndexAsync(docId, 1));
         handler.CorruptDigest = false;
@@ -65,6 +72,7 @@ internal static class ImportSmoke
         public int Uploads { get; private set; }
         public bool CorruptDigest { get; set; }
         public bool CorruptPostings { get; set; }
+        public bool WrongParagraph { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
@@ -104,6 +112,17 @@ internal static class ImportSmoke
                 return Status(HttpStatusCode.OK);
             if (path == reservation + "/index?revision=1" && request.Method == HttpMethod.Get)
                 return IndexResponse();
+            if (path == reservation + "/anchors/paragraph-1/preview?revision=1" && request.Method == HttpMethod.Get)
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        paragraphOrdinal = WrongParagraph ? 2 : 1,
+                        sectionPath = Array.Empty<string>(),
+                        text = "Synthetic original",
+                        truncated = false
+                    }), System.Text.Encoding.UTF8, "application/json")
+                };
             throw new InvalidOperationException("Unexpected import request.");
         }
 
