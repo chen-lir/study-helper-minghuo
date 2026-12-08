@@ -6,4 +6,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="InstallationSmoke" />
+  </ItemGroup>
 </Project>
