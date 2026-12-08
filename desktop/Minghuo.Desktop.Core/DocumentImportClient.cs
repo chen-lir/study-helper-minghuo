@@ -25,6 +25,10 @@ public sealed class ImportSource
     public string Sha256 { get; }
 }
 
+public sealed class DocumentSourceChangedException() : IOException("The selected document has changed.")
+{
+}
+
 public sealed record DocumentStatus(
     Guid Id, string DisplayName, string Format, string State, string Stage, int Revision, DateTimeOffset UpdatedAt);
 
@@ -96,10 +100,10 @@ public sealed class DocumentImportClient : IDisposable
 
         await using var file = OpenSource(source.Path);
         if (file.Length != source.SizeBytes)
-            throw new InvalidDataException("The selected document has changed.");
+            throw new DocumentSourceChangedException();
         var digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(file, cancellationToken));
         if (!string.Equals(digest, source.Sha256, StringComparison.Ordinal))
-            throw new InvalidDataException("The selected document has changed.");
+            throw new DocumentSourceChangedException();
 
         var route = DocumentPath(documentId);
         using (var reserve = identity.CreateRequest(service, HttpMethod.Put, route))
