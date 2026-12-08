@@ -1,0 +1,1 @@
+"""Minghuo HTTP API."""
