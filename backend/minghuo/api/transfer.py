@@ -112,6 +112,28 @@ def receive(db, install_id, doc_id, length, digest, stream):
     return 202, "queued"
 
 
+def assemble_source(db, doc):
+    parts = db.execute(
+        select(source_parts.c.part_no, source_parts.c.bytes)
+        .where(scope(source_parts, doc["install_id"], doc["doc_id"]))
+        .order_by(source_parts.c.part_no)
+    )
+    source = bytearray()
+    for ordinal, row in enumerate(parts):
+        if (
+            row.part_no != ordinal
+            or len(source) + len(row.bytes) > doc["validated_upload_size"]
+        ):
+            raise TransferError(503, "SOURCE_CORRUPT")
+        source.extend(row.bytes)
+    if (
+        len(source) != doc["validated_upload_size"]
+        or sha256(source).hexdigest() != doc["sha256"]
+    ):
+        raise TransferError(503, "SOURCE_CORRUPT")
+    return bytes(source)
+
+
 def read_index(db, install_id, doc_id, revision):
     doc = db.execute(
         select(documents.c.state, documents.c.revision).where(

@@ -50,3 +50,9 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- ar
 ~~~powershell
 dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- --live artifacts/desktop-check https://127.0.0.1:8443 artifacts/test-cert.pem artifacts/synthetic.pdf
 ~~~
+
+## 原文预览
+
+在资料窗口选中分析就绪的文档，点击「查看原文」并选择位置。PDF 按物理页显示，页标签单独标注。DOCX 按标题路径和段落号显示原文，长段落最多显示前 8192 字符。
+
+接口为 `GET /v1/documents/{docId}/anchors/{anchorId}/preview?revision=1`。服务核对安装实例、文档状态、修订版和索引位置。PDF 返回 PNG，DOCX 返回段落 JSON。响应禁止缓存，渲染前后均检查访问权限。客户端仅在打开预览时请求一个位置。

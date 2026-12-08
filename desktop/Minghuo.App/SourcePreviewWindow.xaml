@@ -1,0 +1,33 @@
+<Window x:Class="Minghuo.App.SourcePreviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="原文预览" Width="760" Height="660" MinWidth="450" MinHeight="280"
+        Background="#F1F4F7" Foreground="#152436" FontFamily="Microsoft YaHei UI"
+        WindowStartupLocation="CenterOwner">
+    <Grid Margin="22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <DockPanel>
+            <Button x:Name="OpenAnchor" DockPanel.Dock="Right" Padding="12,6" Margin="8,0,0,0"
+                    Content="查看位置" Click="ShowSelected" />
+            <ComboBox x:Name="Anchors" DisplayMemberPath="Label" MinHeight="32"
+                      AutomationProperties.Name="原文位置" />
+        </DockPanel>
+        <TextBlock x:Name="Position" Grid.Row="1" Margin="0,12,0,10" TextWrapping="Wrap"
+                   AutomationProperties.LiveSetting="Polite" />
+        <Border Grid.Row="2" Background="White" BorderBrush="#C7D1DD" BorderThickness="1">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="12">
+                    <Image x:Name="Page" Stretch="Uniform" Visibility="Collapsed"
+                           AutomationProperties.Name="PDF 原文页" />
+                    <TextBox x:Name="Paragraph" Visibility="Collapsed" IsReadOnly="True" TextWrapping="Wrap"
+                             BorderThickness="0" Background="Transparent" Padding="8" FontSize="17"
+                             AutomationProperties.Name="DOCX 原文段落" />
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+    </Grid>
+</Window>

@@ -135,6 +135,19 @@ public partial class MainWindow : Window
         });
     }
 
+    private async void PreviewClick(object sender, RoutedEventArgs e)
+    {
+        if (Documents.SelectedItem is not DocumentRow { Document.State: "ready" } row)
+            return;
+        await RunAsync(async token =>
+        {
+            await EnsureRegistered(token);
+            var index = await client!.GetIndexAsync(row.Document.Id, row.Document.Revision, token);
+            token.ThrowIfCancellationRequested();
+            new SourcePreviewWindow(client, index) { Owner = this }.ShowDialog();
+        });
+    }
+
     private async void RefreshClick(object sender, RoutedEventArgs e) =>
         await RunAsync(token => RefreshAsync(all: true, token));
 
@@ -259,6 +272,8 @@ public partial class MainWindow : Window
         RefreshButton.IsEnabled = available;
         ResumeButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "awaiting_upload" };
+        PreviewButton.IsEnabled = available &&
+            Documents.SelectedItem is DocumentRow { Document.State: "ready" };
     }
 
     private void CloseLibrary(object? sender, EventArgs e)
