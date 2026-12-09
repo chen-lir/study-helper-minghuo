@@ -15,6 +15,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from minghuo.api.documents import documents
+from minghuo.api.explanation_storage import evidence
 from minghuo.api.pipeline_storage import jobs, packages
 from minghuo.api.registry import installations
 from minghuo.api.transfer import TransferError, assemble_source, scope
@@ -183,7 +184,7 @@ def load_source(engine, key):
             raise AnalysisError("DIGEST_MISMATCH") from exc
 
 
-def parse(source_format, source, tesseract):
+def parse(source_format, source, tesseract, timeout=900):
     command = [sys.executable, "-m", "minghuo.parser", source_format, "-"]
     if source_format == "pdf" and tesseract:
         command += ["--tesseract", str(tesseract)]
@@ -195,7 +196,7 @@ def parse(source_format, source, tesseract):
             capture_output=True,
             cwd=PARSE_ROOT,
             env=parser_environment(),
-            timeout=900,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AnalysisError("PARSER_TIMEOUT", retryable=True) from exc
@@ -278,7 +279,7 @@ def index(key, parsed):
     return gzip.compress(raw, mtime=0), sha256(raw).hexdigest(), len(raw)
 
 
-def finish(engine, key, package=None, error=None):
+def finish(engine, key, package=None, error=None, source_spans=()):
     job_filter, document = filters(key)
     with engine.begin() as db:
         if (
@@ -318,6 +319,22 @@ def finish(engine, key, package=None, error=None):
                     schema_version=1,
                 )
             )
+            if source_spans:
+                db.execute(
+                    evidence.insert(),
+                    [
+                        {
+                            "install_id": key["install_id"],
+                            "doc_id": key["doc_id"],
+                            "revision": key["revision"],
+                            "span_id": span["id"],
+                            "anchor_id": span["anchorId"],
+                            "ordinal": span["ordinal"],
+                            "text": span["text"],
+                        }
+                        for span in source_spans
+                    ],
+                )
             state, code, revision = "ready", None, key["revision"]
         else:
             state = (
@@ -362,11 +379,12 @@ def run_one(engine, tesseract=None):
     heartbeat.start()
     try:
         source_format, source = load_source(engine, key)
-        result = index(key, parse(source_format, source, tesseract))
+        parsed = parse(source_format, source, tesseract)
+        result = index(key, parsed)
     except AnalysisError as error:
         finish(engine, key, error=error)
     else:
-        finish(engine, key, package=result)
+        finish(engine, key, package=result, source_spans=parsed["spans"])
     finally:
         stopped.set()
         heartbeat.join()

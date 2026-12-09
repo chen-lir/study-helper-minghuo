@@ -38,6 +38,12 @@ internal static class ImportSmoke
         await MustReject(() => importer.GetPreviewAsync(docId, 1, "paragraph-1"));
         handler.WrongParagraph = false;
 
+        var summaryId = Guid.NewGuid();
+        var location = new ReadingLocation(docId, 1, "paragraph-1", 1.0);
+        var points = await importer.GetReadingSummaryAsync(location, summaryId);
+        if (!points.SequenceEqual(["Synthetic summary"]))
+            throw new InvalidOperationException("The reading summary was not validated.");
+
         handler.CorruptDigest = true;
         await MustReject(() => importer.GetIndexAsync(docId, 1));
         handler.CorruptDigest = false;
@@ -123,6 +129,24 @@ internal static class ImportSmoke
                         truncated = false
                     }), System.Text.Encoding.UTF8, "application/json")
                 };
+            if (path == reservation + "/explanations" && request.Method == HttpMethod.Post)
+            {
+                using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                var body = json.RootElement;
+                if (body.EnumerateObject().Count() != 4 ||
+                    body.GetProperty("location").EnumerateObject().Count() != 1 ||
+                    body.GetProperty("location").GetProperty("anchorId").GetString() != "paragraph-1")
+                    throw new InvalidOperationException("The summary transmitted non-location data.");
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        requestId = body.GetProperty("requestId").GetGuid(),
+                        kind = "summary", revision = 1, location = new { anchorId = "paragraph-1" },
+                        bullets = new[] { new { text = "Synthetic summary" } }
+                    }))
+                };
+            }
             throw new InvalidOperationException("Unexpected import request.");
         }
 

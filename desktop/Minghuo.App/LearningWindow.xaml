@@ -11,6 +11,8 @@
                   SelectionChanged="OnSelectionChanged" AutomationProperties.Name="阅读窗口" />
         <TextBlock x:Name="Status" TextWrapping="Wrap" Margin="0,12,0,14" MinHeight="40"
                    AutomationProperties.LiveSetting="Polite" />
+        <TextBlock x:Name="Summary" TextWrapping="Wrap" Margin="0,0,0,12"
+                   Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
         <WrapPanel>
             <Button x:Name="StartButton" Content="确认共享" Click="StartClick" Padding="12,6" Margin="0,0,7,0" />
             <Button x:Name="PauseButton" Content="暂停" Click="PauseClick" Padding="12,6" Margin="0,0,7,0" />

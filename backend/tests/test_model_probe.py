@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -62,3 +63,43 @@ def test_probe_posts_schema_and_validates_reply():
         "synthetic-1"
     ]
     assert body["stream"] is False
+
+
+def test_summary_model_uses_structured_http_contract():
+    from minghuo.api.ollama_summary import OllamaSummary, validate_bullets
+
+    captured = []
+
+    class LocalModel(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            captured.append((self.path, payload))
+            result = {"bullets": [{"text": "测试要点", "evidenceSpanIds": ["span-1"]}]}
+            body = json.dumps(
+                {
+                    "done": True,
+                    "done_reason": "stop",
+                    "message": {"content": json.dumps(result)},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), LocalModel) as local:
+        local.timeout = 3
+        thread = threading.Thread(target=local.handle_request)
+        thread.start()
+        texts = {"span-1": "合成模型验证资料"}
+        try:
+            bullets = asyncio.run(
+                OllamaSummary(f"http://127.0.0.1:{local.server_port}", "fixture")(texts)
+            )
+        finally:
+            thread.join(timeout=4)
+        assert validate_bullets(bullets, texts) == bullets
+    path, payload = captured[0]
+    assert path == "/api/chat"
+    assert payload["stream"] is False
+    assert "合成模型验证资料" in payload["messages"][1]["content"]

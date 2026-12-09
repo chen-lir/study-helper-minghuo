@@ -6,6 +6,7 @@ from hashlib import sha256
 from threading import BoundedSemaphore
 from uuid import UUID, uuid4
 
+from anyio import fail_after
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -14,7 +15,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from minghuo.worker.analysis import AnalysisError, parse
+
 from . import documents as docs
+from .explanations import SummaryRequest, finish_summary, reserve_summary
+from .ollama_summary import OllamaSummary, validate_bullets
 from .preview import preview_anchor, render_preview
 from .registry import Registry
 from .retry import retry_analysis
@@ -80,7 +85,7 @@ def problem(request: Request, status: int, code: str, title: str, retryable=Fals
     )
 
 
-def create_app() -> FastAPI:
+def create_app(summary_model=None) -> FastAPI:
     pepper = load_pepper()
     engine = create_engine(
         database_url(),
@@ -91,6 +96,10 @@ def create_app() -> FastAPI:
     )
     registry = Registry(engine, pepper)
     previews = BoundedSemaphore(2)
+    explanations = BoundedSemaphore(2)
+    model = summary_model or OllamaSummary(
+        os.environ.get("OLLAMA_BASE_URL"), os.environ.get("OLLAMA_MODEL")
+    )
 
     @asynccontextmanager
     async def lifespan(_):
@@ -430,5 +439,116 @@ def create_app() -> FastAPI:
                 request, 503, "SERVICE_UNAVAILABLE", "Retry unavailable", True
             )
         return JSONResponse({"state": state}, status_code=202)
+
+    @app.post("/v1/documents/{doc_id}/explanations")
+    async def summarize(request: Request, doc_id: str):
+        authorization = credentials(request)
+        if authorization is None:
+            return problem(request, 401, "INVALID_CREDENTIALS", "Invalid credentials")
+        doc_id = parse_id(doc_id)
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > 8192:
+                return problem(request, 413, "LIMIT_EXCEEDED", "Request body too large")
+            payload.extend(chunk)
+        try:
+            description = SummaryRequest.model_validate_json(payload)
+            if description.requestId.int == 0:
+                raise ValueError("empty request ID")
+        except ValueError:
+            return problem(
+                request, 422, "INVALID_LOCATION", "Invalid explanation request"
+            )
+        if not explanations.acquire(blocking=False):
+            return problem(
+                request, 429, "RATE_LIMITED", "Explanation capacity exceeded", True
+            )
+
+        def prepare():
+            install_id, secret = authorization
+            with engine.begin() as db:
+                if not registry.authenticate_in_transaction(db, install_id, secret):
+                    raise TransferError(401, "INVALID_CREDENTIALS")
+                if doc_id is None:
+                    raise TransferError(404, "DOCUMENT_NOT_FOUND")
+                return reserve_summary(db, install_id, doc_id, description)
+
+        def persist(key, expires, result):
+            install_id, secret = authorization
+            with engine.begin() as db:
+                if not registry.authenticate_in_transaction(db, install_id, secret):
+                    raise TransferError(401, "INVALID_CREDENTIALS")
+                doc = docs.get_document(db, install_id, doc_id)
+                if (
+                    doc is None
+                    or doc["state"] != "ready"
+                    or doc["revision"] != description.revision
+                ):
+                    raise TransferError(409, "STALE_REVISION")
+                finish_summary(db, key, expires, result)
+
+        try:
+            cached, pending = await run_in_threadpool(prepare)
+            if cached is not None:
+                return JSONResponse(cached)
+            key, expires, anchor, ids, texts, legacy = pending
+            with fail_after(20):
+                if legacy is not None:
+                    parsed = await run_in_threadpool(
+                        parse, *legacy, os.environ.get("PARSER_TESSERACT"), 4
+                    )
+                    texts = {
+                        span["id"]: span["text"]
+                        for span in parsed["spans"]
+                        if span["id"] in ids and span["anchorId"] == anchor["id"]
+                    }
+                    if set(texts) != set(ids):
+                        raise TransferError(503, "PARSER_UNAVAILABLE")
+                payload_texts = {key: texts[key] for key in ids}
+                bullets = validate_bullets(await model(payload_texts), payload_texts)
+                references = [
+                    {
+                        "concept": "",
+                        "anchorId": anchor["id"],
+                        "label": f"文件第 {anchor['filePage']} 页"
+                        if anchor["kind"] == "page"
+                        else f"第 {anchor['paragraphOrdinal']} 段",
+                        "quote": texts[id][:160],
+                        "kind": "source",
+                    }
+                    for id in dict.fromkeys(
+                        span for bullet in bullets for span in bullet["evidenceSpanIds"]
+                    )
+                ]
+                result = {
+                    "requestId": str(description.requestId),
+                    "revision": description.revision,
+                    "kind": description.kind,
+                    "location": {"anchorId": anchor["id"], "spanIds": ids},
+                    "bullets": bullets,
+                    "answerSections": [],
+                    "references": references,
+                    "warnings": [],
+                }
+                await run_in_threadpool(persist, key, expires, result)
+            return JSONResponse(result)
+        except TransferError as exc:
+            return problem(
+                request,
+                exc.status,
+                exc.code,
+                "Explanation unavailable",
+                exc.status in (429, 503) or exc.code == "REQUEST_IN_PROGRESS",
+            )
+        except (TimeoutError, AnalysisError):
+            return problem(
+                request, 503, "PARSER_TIMEOUT", "Explanation unavailable", True
+            )
+        except SQLAlchemyError:
+            return problem(
+                request, 503, "SERVICE_UNAVAILABLE", "Explanation unavailable", True
+            )
+        finally:
+            explanations.release()
 
     return app

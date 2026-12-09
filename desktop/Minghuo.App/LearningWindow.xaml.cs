@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.IO;
+using System.Net.Http;
+using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -12,28 +14,34 @@ public partial class LearningWindow : Window
 {
     private readonly LocalDocument document;
     private readonly WindowReadingPipeline pipeline;
+    private readonly DocumentImportClient client;
+    private ReadingLocation? summaryLocation;
+    private CancellationTokenSource? summaryRequest;
+    private long summaryGeneration;
     private WindowTarget? confirmed;
     private CancellationTokenSource? active;
     private Task? running;
     private bool stopping;
     private bool allowClose;
 
-    internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline)
+    internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client)
     {
         this.document = document;
         this.pipeline = pipeline;
+        this.client = client;
         InitializeComponent();
         DocumentLabel.Text = document.Source.DisplayName;
         var desktop = SystemParameters.WorkArea;
         Left = Math.Max(desktop.Left, desktop.Right - Width - 16);
         Top = desktop.Top + 28;
         WindowChoices.ItemsSource = WindowTarget.List();
-        Status.Text = "选择阅读窗口。确认后，画面与 OCR 文字仅在本机用于定位。";
+        Status.Text = "选择阅读窗口。画面和识别文字仅在本机处理。确认位置后，服务根据已上传原文生成要点。";
         Closing += OnClosing;
         Closed += (_, _) =>
         {
             active?.Cancel();
             pipeline.Pause();
+            ClearSummary();
         };
         UpdateActions();
     }
@@ -78,6 +86,7 @@ public partial class LearningWindow : Window
         }
         finally
         {
+            ClearSummary();
             var cancelled = session.IsCancellationRequested;
             active = null;
             running = null;
@@ -104,6 +113,61 @@ public partial class LearningWindow : Window
             "ended" => "共享已结束 · 阅读窗口已关闭",
             _ => "共享中 · 位置未确认"
         };
+        UpdateSummary(update.Location);
+    }
+
+    private void UpdateSummary(ReadingLocation? location)
+    {
+        if ((location is null && summaryLocation is null) || (location is not null && summaryLocation is not null &&
+            location.DocumentId == summaryLocation.DocumentId && location.Revision == summaryLocation.Revision &&
+            location.AnchorId == summaryLocation.AnchorId))
+            return;
+        summaryGeneration++;
+        summaryLocation = location;
+        Summary.Visibility = location is null ? Visibility.Collapsed : Visibility.Visible;
+        Summary.Text = location is null ? "" : "正在生成阅读要点…";
+        StartLatestSummary();
+    }
+
+    private void StartLatestSummary()
+    {
+        if (summaryRequest is not null || summaryLocation is not ReadingLocation location ||
+            active is not { IsCancellationRequested: false } session)
+            return;
+        summaryRequest = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+        _ = LoadSummaryAsync(location, summaryGeneration, summaryRequest);
+    }
+
+    private async Task LoadSummaryAsync(ReadingLocation location, long generation, CancellationTokenSource operation)
+    {
+        try
+        {
+            var points = await client.GetReadingSummaryAsync(location, Guid.NewGuid(), operation.Token);
+            if (generation == summaryGeneration && !operation.IsCancellationRequested)
+                Summary.Text = string.Join(Environment.NewLine, points.Select(point => "• " + point));
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or
+            InvalidDataException or JsonException or OperationCanceledException)
+        {
+            if (generation == summaryGeneration && !operation.IsCancellationRequested)
+                Summary.Text = "阅读要点暂不可用。";
+        }
+        finally
+        {
+            summaryRequest = null;
+            operation.Dispose();
+            if (generation != summaryGeneration)
+                StartLatestSummary();
+        }
+    }
+
+    private void ClearSummary()
+    {
+        summaryRequest?.Cancel();
+        summaryGeneration++;
+        summaryLocation = null;
+        Summary.Text = "";
+        Summary.Visibility = Visibility.Collapsed;
     }
 
     private static string PositionText(string anchorId)
@@ -138,6 +202,7 @@ public partial class LearningWindow : Window
         var task = running;
         active?.Cancel();
         pipeline.Pause();
+        ClearSummary();
         UpdateActions();
         try
         {
