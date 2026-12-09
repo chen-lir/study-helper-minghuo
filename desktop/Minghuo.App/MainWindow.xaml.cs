@@ -256,7 +256,8 @@ public partial class MainWindow : Window
     private async Task RefreshAsync(bool all, CancellationToken token)
     {
         var records = store!.ReadAll().Where(document => all || document.State is "queued" or "parsing" or "graphing").ToArray();
-        if (records.Length == 0)
+        var pendingChat = store.ReadPendingChatClears();
+        if (records.Length == 0 && pendingChat.Count == 0)
             return;
         await EnsureRegistered(token);
         foreach (var record in records)
@@ -271,6 +272,8 @@ public partial class MainWindow : Window
                 // This local import may have been interrupted before the reservation reached the server.
             }
         }
+        if (pendingChat.Count > 0)
+            await client!.SyncChatClearsAsync(store, token);
         if ((all || !busy) && !token.IsCancellationRequested)
         {
             Reload();

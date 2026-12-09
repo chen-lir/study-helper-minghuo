@@ -21,7 +21,9 @@ public partial class LearningWindow : Window
     private readonly LocalDocumentStore library;
     private readonly CancellationTokenSource closingChat = new();
     private QuestionAttempt? retryQuestion;
-    private bool asking;
+    private CancellationTokenSource? questionOperation;
+    private bool hasConversation;
+    private bool clearing;
     private CancellationTokenSource? detailRequest;
     private ExplanationReference? detailReference;
     private ReadingLocation? summaryLocation;
@@ -229,10 +231,11 @@ public partial class LearningWindow : Window
     private async void AskClick(object sender, RoutedEventArgs e)
     {
         var text = Question.Text.Trim();
-        if (asking || summaryLocation is not ReadingLocation location || text.Length == 0 ||
+        if (questionOperation is not null || summaryLocation is not ReadingLocation location || text.Length == 0 ||
             closingChat.IsCancellationRequested)
             return;
-        asking = true;
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(closingChat.Token);
+        questionOperation = operation;
         UpdateActions();
         QuestionStatus.Text = "正在回答发起位置的问题…";
         try
@@ -247,8 +250,10 @@ public partial class LearningWindow : Window
             }
 
             var result = await client.AskReadingQuestionAsync(attempt.Location, attempt.Id, attempt.Epoch,
-                attempt.Text, attempt.History, closingChat.Token);
-            closingChat.Token.ThrowIfCancellationRequested();
+                attempt.Text, attempt.History, operation.Token);
+            operation.Token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(questionOperation, operation))
+                return;
             var answer = string.Join(Environment.NewLine + Environment.NewLine,
                 result.Sections.Select(section => SectionLabel(section.Label) + Environment.NewLine + section.Text));
             library.SaveChatTurn(document.Id, attempt.Epoch,
@@ -262,12 +267,58 @@ public partial class LearningWindow : Window
         catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException or
             JsonException or OperationCanceledException or SqliteException or CryptographicException)
         {
-            if (!closingChat.IsCancellationRequested)
+            if (!operation.IsCancellationRequested && ReferenceEquals(questionOperation, operation))
                 QuestionStatus.Text = "暂时无法完成问题。保留原文和位置后，可再次发送。";
         }
         finally
         {
-            asking = false;
+            if (ReferenceEquals(questionOperation, operation))
+            {
+                questionOperation = null;
+                if (!closingChat.IsCancellationRequested)
+                    UpdateActions();
+            }
+        }
+    }
+
+    private async void ClearChatClick(object sender, RoutedEventArgs e)
+    {
+        if (clearing || MessageBox.Show(this, "清空当前资料的问答记录？", "清空问答",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+        try
+        {
+            library.ClearChat(document.Id);
+        }
+        catch (Exception error) when (error is SqliteException or IOException)
+        {
+            QuestionStatus.Text = "无法清空本机问答，请检查资料库。";
+            return;
+        }
+        questionOperation?.Cancel();
+        questionOperation = null;
+        retryQuestion = null;
+        hasConversation = false;
+        Conversation.Text = "";
+        Question.Clear();
+        QuestionStatus.Text = "本机问答已清空，正在同步清理云端回执。";
+        clearing = true;
+        UpdateActions();
+        try
+        {
+            await client.SyncChatClearsAsync(library, closingChat.Token, document.Id);
+            if (!closingChat.IsCancellationRequested && questionOperation is null && !hasConversation)
+                QuestionStatus.Text = "问答已清空。";
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException or
+            OperationCanceledException or SqliteException)
+        {
+            if (!closingChat.IsCancellationRequested && questionOperation is null && !hasConversation)
+                QuestionStatus.Text = "本机问答已清空，云端回执将在联网后继续清理。";
+        }
+        finally
+        {
+            clearing = false;
             if (!closingChat.IsCancellationRequested)
                 UpdateActions();
         }
@@ -282,6 +333,7 @@ public partial class LearningWindow : Window
     private void RefreshConversation()
     {
         var turns = library.ReadRecentChat(document.Id, 12);
+        hasConversation = turns.Count > 0;
         Conversation.Text = string.Join(Environment.NewLine + Environment.NewLine,
             turns.Select(turn => PositionText(turn.AnchorId) + " · 提问" + Environment.NewLine + turn.Question
                 + Environment.NewLine + turn.Answer));
@@ -396,8 +448,10 @@ public partial class LearningWindow : Window
         EndButton.IsEnabled = !stopping;
         DetailButton.IsEnabled = runningNow && !stopping && summaryLocation is not null && detailRequest is null;
         if (AskButton is not null)
-            AskButton.IsEnabled = runningNow && !stopping && !asking && summaryLocation is not null
+            AskButton.IsEnabled = runningNow && !stopping && questionOperation is null && summaryLocation is not null
                 && !string.IsNullOrWhiteSpace(Question.Text);
+        if (ClearChatButton is not null)
+            ClearChatButton.IsEnabled = !clearing && (hasConversation || questionOperation is not null || retryQuestion is not null);
         WindowChoices.IsEnabled = !runningNow && !stopping && confirmed is null;
     }
 }

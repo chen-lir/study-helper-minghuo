@@ -33,5 +33,16 @@ explanation_receipts = Table(
     Column("fingerprint", String(64), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False),
     Column("result", JSON),
+    Column("chat_epoch", Uuid),
+    ForeignKeyConstraint(("install_id", "doc_id"), REF, ondelete="CASCADE"),
+)
+
+
+revoked_epochs = Table(
+    "revoked_chat_epochs",
+    metadata,
+    *scope(),
+    Column("epoch", Uuid, primary_key=True),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
     ForeignKeyConstraint(("install_id", "doc_id"), REF, ondelete="CASCADE"),
 )

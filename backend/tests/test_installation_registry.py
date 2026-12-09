@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import io
 import json
@@ -6,6 +7,7 @@ import secrets
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -18,7 +20,7 @@ from starlette.requests import ClientDisconnect
 from test_parser import docx_bytes, pdf_bytes
 
 from minghuo.api.app import create_app, database_url, load_pepper
-from minghuo.api.explanation_storage import evidence
+from minghuo.api.explanation_storage import evidence, explanation_receipts
 from minghuo.api.pipeline_storage import jobs, source_parts
 from minghuo.api.registry import Registry, installations
 from minghuo.worker.analysis import AnalysisError, claim, finish, run_one
@@ -531,9 +533,13 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
         ]
 
     questions = []
+    entered_model, release_model = Event(), Event()
 
     async def question_model(texts, *, question, history):
         questions.append((texts, question, history))
+        if question == "等待中的合成问题":
+            entered_model.set()
+            assert await asyncio.to_thread(release_model.wait, 8)
         return [
             {
                 "label": "sourceExplanation",
@@ -706,3 +712,58 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
         )
         assert client.post(url, headers=other, json=question).status_code == 404
         assert questions == [({"span-1": "原文要点和证据"}, "这段讲了什么？", history)]
+
+        old_epoch = question["chatEpoch"]
+        clear_url = base + f"/chat-receipts?epoch={old_epoch}"
+        assert client.delete(clear_url, headers=other).status_code == 404
+        assert (
+            client.delete(
+                base + "/chat-receipts?epoch=invalid", headers=auth
+            ).status_code
+            == 422
+        )
+        assert client.delete(clear_url, headers=auth).status_code == 204
+        assert client.delete(clear_url, headers=auth).status_code == 204
+        assert (
+            client.post(url, headers=auth, json=question).json()["code"]
+            == "CHAT_EPOCH_REVOKED"
+        )
+        assert client.post(url, headers=auth, json=request).status_code == 200
+
+        waiting = dict(
+            question,
+            requestId=str(uuid4()),
+            chatEpoch=str(uuid4()),
+            question="等待中的合成问题",
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(client.post, url, headers=auth, json=waiting)
+            try:
+                assert entered_model.wait(5)
+                assert (
+                    client.delete(
+                        base + f"/chat-receipts?epoch={waiting['chatEpoch']}",
+                        headers=auth,
+                    ).status_code
+                    == 204
+                )
+            finally:
+                release_model.set()
+            assert task.result(timeout=8).json()["code"] == "CHAT_EPOCH_REVOKED"
+        with registry_db.connect() as db:
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(explanation_receipts)
+                    .where(explanation_receipts.c.chat_epoch.is_not(None))
+                )
+                == 0
+            )
+        assert (
+            client.post(
+                url,
+                headers=auth,
+                json=dict(question, requestId=str(uuid4()), chatEpoch=str(uuid4())),
+            ).status_code
+            == 200
+        )

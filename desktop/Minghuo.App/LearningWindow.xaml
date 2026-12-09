@@ -24,6 +24,8 @@
                 <TextBox x:Name="Question" TextWrapping="Wrap" MinHeight="34" MaxHeight="90" MaxLength="2000"
                          TextChanged="QuestionChanged" AutomationProperties.Name="当前阅读问题" Margin="0,8,0,6" />
                 <DockPanel>
+                    <Button x:Name="ClearChatButton" Content="清空问答" Click="ClearChatClick"
+                            DockPanel.Dock="Right" Padding="8,4" Margin="5,0,0,0" />
                     <Button x:Name="AskButton" Content="发送问题" Click="AskClick" DockPanel.Dock="Right" Padding="10,4" />
                     <TextBlock x:Name="QuestionStatus" Text="问题和近期对话将发往明惑服务。"
                                TextWrapping="Wrap" Margin="0,0,8,0" AutomationProperties.LiveSetting="Polite" />
