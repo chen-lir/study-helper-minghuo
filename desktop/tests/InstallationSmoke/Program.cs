@@ -46,7 +46,8 @@ catch (System.Security.Cryptography.CryptographicException)
 await ImportSmoke.RunAsync(loaded, args[0]);
 await LibrarySmoke.RunAsync(args[0]);
 LocatorSmoke.Run();
-Console.WriteLine("Installation identity, document import, desktop library, and reading locator checks passed.");
+await WindowOcrSmoke.RunAsync();
+Console.WriteLine("Installation identity, document import, desktop library, reading locator, and window OCR checks passed.");
 
 sealed class RegistrationHandler(Guid id) : HttpMessageHandler
 {

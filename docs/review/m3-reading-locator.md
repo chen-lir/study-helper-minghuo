@@ -11,4 +11,10 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- ar
 python -m pytest backend/tests/test_index_features.py -q
 ~~~
 
-合成测试覆盖中英及增补平面汉字的 Python/.NET 归一化一致性、双页歧义、重复页眉页脚特征、跨文档冲突、缺少身份凭据、位置切换、DOCX 锚点和过期采样。桌面的真实选窗、画面稳定检测、OCR 输入与定位器的联调，以及双 Windows 阅读器验收仍待完成。
+合成测试覆盖中英及增补平面汉字的 Python/.NET 归一化一致性、双页歧义、重复页眉页脚特征、跨文档冲突、缺少身份凭据、位置切换、DOCX 锚点和过期采样。双 Windows 阅读器的真实选窗、WGC 采集与窗口身份识别仍待联调。
+
+## 窗口 OCR 链路
+
+画面输入使用 PNG 和 32×32 灰度缩略图。在当前共享代数中，稳定检测以 4 Hz 采样。达到 1200 ms 的稳定时间后才调用 Tesseract。窗口不可用、画面变化或暂停会撤销当前位置并废弃旧 OCR。OCR 进程仅在本机通过标准输入和输出处理画面，设有 2 秒和 1 MiB 输出上限。TSV 词框合并为正文行并排除边缘工具栏区域。
+
+设置 `MINGHUO_TEST_TESSERACT` 为 Tesseract 5 的可执行文件路径，`MINGHUO_TEST_TESSDATA` 为包含 `chi_sim.traineddata` 与 `eng.traineddata` 的目录，然后运行上面的桌面冒烟测试。测试生成合成双语画面，验证实际 OCR 进程、TSV 行合并以及画面变化、失联、暂停和延迟结果抑制。没有配置这两个变量时，运行 TSV 与会话状态的合成测试。
