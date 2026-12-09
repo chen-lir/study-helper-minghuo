@@ -1,0 +1,20 @@
+<Window x:Class="Minghuo.App.LearningWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="明惑 · 阅读定位" Width="388" SizeToContent="Height" ResizeMode="NoResize"
+        Topmost="True" ShowActivated="False" Background="#F1F4F7" Foreground="#152436"
+        FontFamily="Microsoft YaHei UI">
+    <StackPanel Margin="20">
+        <TextBlock x:Name="DocumentLabel" FontSize="17" FontWeight="SemiBold"
+                   TextTrimming="CharacterEllipsis" Margin="0,0,0,13" />
+        <ComboBox x:Name="WindowChoices" DisplayMemberPath="Title" MinHeight="34"
+                  SelectionChanged="OnSelectionChanged" AutomationProperties.Name="阅读窗口" />
+        <TextBlock x:Name="Status" TextWrapping="Wrap" Margin="0,12,0,14" MinHeight="40"
+                   AutomationProperties.LiveSetting="Polite" />
+        <WrapPanel>
+            <Button x:Name="StartButton" Content="确认共享" Click="StartClick" Padding="12,6" Margin="0,0,7,0" />
+            <Button x:Name="PauseButton" Content="暂停" Click="PauseClick" Padding="12,6" Margin="0,0,7,0" />
+            <Button x:Name="EndButton" Content="结束" Click="EndClick" Padding="12,6" />
+        </WrapPanel>
+    </StackPanel>
+</Window>

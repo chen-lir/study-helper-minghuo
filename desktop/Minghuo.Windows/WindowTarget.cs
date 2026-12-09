@@ -11,13 +11,15 @@ public sealed class WindowTarget
     public nint Handle { get; }
     public int ProcessId { get; }
     public string Title { get; }
+    public string ProcessName { get; }
 
-    private WindowTarget(nint handle, int processId, long processStart, string title)
+    private WindowTarget(nint handle, int processId, long processStart, string title, string processName)
     {
         Handle = handle;
         ProcessId = processId;
         this.processStart = processStart;
         Title = title;
+        ProcessName = processName;
     }
 
     public static IReadOnlyList<WindowTarget> List()
@@ -36,18 +38,34 @@ public sealed class WindowTarget
     {
         if (!CanCapture(handle))
             return null;
-        var length = Math.Min(Native.GetWindowTextLength(handle), 512);
-        if (length <= 0)
+        if (!TryProcess(handle, out var pid, out var started, out var processName) ||
+            ReadTitle(handle) is not string title)
             return null;
-        var title = new StringBuilder(length + 1);
-        if (Native.GetWindowText(handle, title, title.Capacity) == 0 ||
-            !TryProcess(handle, out var pid, out var started))
-            return null;
-        return new WindowTarget(handle, pid, started, title.ToString());
+        var target = new WindowTarget(handle, pid, started, title, processName);
+        return target.HasSameIdentity() ? target : null;
     }
 
-    public bool IsCurrent() => CanCapture(Handle) && TryProcess(Handle, out var pid, out var started) &&
+    public bool HasSameIdentity() => TryProcess(Handle, out var pid, out var started, out _) &&
         pid == ProcessId && started == processStart;
+
+    public bool IsCurrent() => CanCapture(Handle) && HasSameIdentity();
+
+    public string? ReadCurrentTitle()
+    {
+        if (!HasSameIdentity())
+            return null;
+        var title = ReadTitle(Handle);
+        return HasSameIdentity() ? title : null;
+    }
+
+    private static string? ReadTitle(nint handle)
+    {
+        var length = Native.GetWindowTextLength(handle);
+        if (length is <= 0 or > 512)
+            return null;
+        var title = new StringBuilder(length + 1);
+        return Native.GetWindowText(handle, title, title.Capacity) > 0 ? title.ToString() : null;
+    }
 
     private static bool CanCapture(nint handle)
     {
@@ -58,16 +76,18 @@ public sealed class WindowTarget
         return Native.DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked == 0;
     }
 
-    private static bool TryProcess(nint handle, out int pid, out long started)
+    private static bool TryProcess(nint handle, out int pid, out long started, out string name)
     {
         Native.GetWindowThreadProcessId(handle, out pid);
         started = 0;
+        name = "";
         if (pid <= 0)
             return false;
         try
         {
             using var process = Process.GetProcessById(pid);
             started = process.StartTime.ToUniversalTime().Ticks;
+            name = process.ProcessName;
             return !process.HasExited;
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)

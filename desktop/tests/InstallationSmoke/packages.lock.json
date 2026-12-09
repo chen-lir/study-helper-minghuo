@@ -50,7 +50,8 @@
       "minghuo.app": {
         "type": "Project",
         "dependencies": {
-          "Minghuo.Desktop.Core": "[1.0.0, )"
+          "Minghuo.Desktop.Core": "[1.0.0, )",
+          "Minghuo.Windows": "[1.0.0, )"
         }
       },
       "minghuo.desktop.core": {

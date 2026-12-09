@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly CancellationTokenSource closing = new();
     private LocalDocumentStore? store;
+    private LearningWindow? learning;
     private DocumentImportClient? client;
     private bool registered;
     private bool busy;
@@ -164,6 +165,58 @@ public partial class MainWindow : Window
         });
     }
 
+    private async void LearnClick(object sender, RoutedEventArgs e)
+    {
+        if (learning is not null || Documents.SelectedItem is not DocumentRow { Document.State: "ready" } row)
+            return;
+        await RunAsync(async token =>
+        {
+            var document = row.Document;
+            var peers = store!.ReadAll().Where(other => other.Id != document.Id &&
+                other.State == "ready" && other.Source.Format == document.Source.Format).ToArray();
+            if (peers.Any(other => WindowDocumentIdentity.SameName(other.Source.DisplayName, document.Source.DisplayName)))
+            {
+                Message.Text = "资料库有同名文档，暂时无法确认阅读窗口对应哪一份。";
+                return;
+            }
+            var executable = Environment.GetEnvironmentVariable("MINGHUO_TESSERACT")
+                ?? Path.Combine(AppContext.BaseDirectory, "tesseract", "tesseract.exe");
+            var tessdata = Environment.GetEnvironmentVariable("MINGHUO_TESSDATA")
+                ?? Path.Combine(AppContext.BaseDirectory, "tesseract", "tessdata");
+            if (!File.Exists(executable) || !File.Exists(Path.Combine(tessdata, "eng.traineddata")) ||
+                !File.Exists(Path.Combine(tessdata, "chi_sim.traineddata")))
+            {
+                Message.Text = "本机 OCR 不可用，请配置 Tesseract 和中英文语言数据。";
+                return;
+            }
+            if (!Minghuo.Windows.SingleWindowCapture.IsSupported())
+            {
+                Message.Text = "此桌面会话不支持 Windows 单窗口采集。";
+                return;
+            }
+            Message.Text = "正在加载阅读索引…";
+            await EnsureRegistered(token);
+            var selected = await client!.GetIndexAsync(document.Id, document.Revision, token);
+            var competing = new List<VerifiedDocumentIndex>();
+            foreach (var other in peers)
+                competing.Add(await client.GetIndexAsync(other.Id, other.Revision, token));
+            token.ThrowIfCancellationRequested();
+
+            var locator = await Task.Run(() => new ReadingLocator(selected, competing), token);
+            token.ThrowIfCancellationRequested();
+            var pipeline = new WindowReadingPipeline(locator, new TesseractWindowOcr(executable, tessdata));
+            learning = new LearningWindow(document, pipeline) { Owner = this };
+            learning.Closed += (_, _) =>
+            {
+                learning = null;
+                if (!closing.IsCancellationRequested)
+                    UpdateActions();
+            };
+            learning.Show();
+            Message.Text = "";
+        });
+    }
+
     private async void PreviewClick(object sender, RoutedEventArgs e)
     {
         if (Documents.SelectedItem is not DocumentRow { Document.State: "ready" } row)
@@ -303,6 +356,8 @@ public partial class MainWindow : Window
             Documents.SelectedItem is DocumentRow { Document.State: "awaiting_upload" };
         RetryAnalysisButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "failed", Document.Retryable: true };
+        LearnButton.IsEnabled = available && learning is null &&
+            Documents.SelectedItem is DocumentRow { Document.State: "ready" };
         PreviewButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "ready" };
     }

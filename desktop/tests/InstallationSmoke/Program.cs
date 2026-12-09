@@ -4,6 +4,7 @@ using Minghuo.Desktop.Core;
 if (args is ["--wgc"])
 {
     await WindowCaptureSmoke.RunAsync();
+    await LearningSessionSmoke.RunAsync();
     return;
 }
 
@@ -52,6 +53,7 @@ catch (System.Security.Cryptography.CryptographicException)
 await ImportSmoke.RunAsync(loaded, args[0]);
 await LibrarySmoke.RunAsync(args[0]);
 LocatorSmoke.Run();
+LearningSessionSmoke.CheckTitleMatching();
 await WindowOcrSmoke.RunAsync();
 Console.WriteLine("Installation identity, document import, desktop library, reading locator, and window OCR checks passed.");
 

@@ -27,6 +27,7 @@
             <Button x:Name="RefreshButton" Content="刷新状态" Click="RefreshClick" />
             <Button x:Name="ResumeButton" Content="继续上传" Click="ResumeClick" />
             <Button x:Name="RetryAnalysisButton" Content="重试分析" Click="RetryAnalysisClick" />
+            <Button x:Name="LearnButton" Content="阅读定位" Click="LearnClick" />
             <Button x:Name="PreviewButton" Content="查看原文" Click="PreviewClick" />
         </WrapPanel>
         <DataGrid x:Name="Documents" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
