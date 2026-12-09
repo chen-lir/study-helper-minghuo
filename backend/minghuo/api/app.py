@@ -85,7 +85,7 @@ def problem(request: Request, status: int, code: str, title: str, retryable=Fals
     )
 
 
-def create_app(summary_model=None, detail_model=None) -> FastAPI:
+def create_app(summary_model=None, detail_model=None, question_model=None) -> FastAPI:
     pepper = load_pepper()
     engine = create_engine(
         database_url(),
@@ -103,6 +103,7 @@ def create_app(summary_model=None, detail_model=None) -> FastAPI:
     )
     summary = summary_model or OllamaSummary(model_url, model_name)
     detailed = detail_model or OllamaSummary(model_url, model_name, detail=True)
+    questions = question_model or OllamaSummary(model_url, model_name, detail=True)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -451,7 +452,7 @@ def create_app(summary_model=None, detail_model=None) -> FastAPI:
         doc_id = parse_id(doc_id)
         payload = bytearray()
         async for chunk in request.stream():
-            if len(payload) + len(chunk) > 8192:
+            if len(payload) + len(chunk) > 64 * 1024:
                 return problem(request, 413, "LIMIT_EXCEEDED", "Request body too large")
             payload.extend(chunk)
         try:
@@ -495,7 +496,7 @@ def create_app(summary_model=None, detail_model=None) -> FastAPI:
             if cached is not None:
                 return JSONResponse(cached)
             key, expires, anchor, ids, texts, legacy = pending
-            detail = description.kind == "detail"
+            detail = description.kind != "summary"
             with fail_after(45 if detail else 20):
                 if legacy is not None:
                     parsed = await run_in_threadpool(
@@ -510,9 +511,16 @@ def create_app(summary_model=None, detail_model=None) -> FastAPI:
                         raise TransferError(503, "PARSER_UNAVAILABLE")
                 payload_texts = {key: texts[key] for key in ids}
                 if detail:
-                    sections = validate_sections(
-                        await detailed(payload_texts), payload_texts
-                    )
+                    if description.kind == "question":
+                        history = [item.model_dump() for item in description.history]
+                        response = await questions(
+                            payload_texts,
+                            question=description.question,
+                            history=history,
+                        )
+                    else:
+                        response = await detailed(payload_texts)
+                    sections = validate_sections(response, payload_texts)
                     bullets = []
                 else:
                     sections = []

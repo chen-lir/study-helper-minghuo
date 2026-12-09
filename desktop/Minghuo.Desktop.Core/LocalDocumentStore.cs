@@ -9,6 +9,8 @@ public sealed record LocalDocument(
     Guid Id, ImportSource Source, string ConsentVersion, string State, int Revision, DateTimeOffset UpdatedAt,
     string? ErrorCode = null, bool Retryable = false);
 
+public sealed record ReadingChatTurn(Guid RequestId, int Revision, string AnchorId, string Question, string Answer);
+
 public sealed class LocalDocumentStore
 {
     private readonly string connectionString;
@@ -62,8 +64,26 @@ public sealed class LocalDocumentStore
                     PRAGMA user_version = 2;
                     """;
                 migration.ExecuteNonQuery();
-                break;
+                goto case 2;
             case 2:
+                migration.CommandText = """
+                    CREATE TABLE chat_epochs (
+                        doc_id TEXT PRIMARY KEY REFERENCES documents_local(doc_id) ON DELETE CASCADE,
+                        epoch TEXT NOT NULL
+                    );
+                    CREATE TABLE chat_turns (
+                        doc_id TEXT NOT NULL REFERENCES chat_epochs(doc_id) ON DELETE CASCADE,
+                        request_id TEXT NOT NULL,
+                        saved_at INTEGER PRIMARY KEY AUTOINCREMENT,
+                        protected_turn BLOB NOT NULL,
+                        UNIQUE (doc_id, request_id)
+                    );
+                    CREATE INDEX ix_chat_turns_document ON chat_turns(doc_id, saved_at);
+                    PRAGMA user_version = 3;
+                    """;
+                migration.ExecuteNonQuery();
+                break;
+            case 3:
                 break;
             default:
                 throw new InvalidDataException("Unsupported local document database version.");
@@ -168,6 +188,76 @@ public sealed class LocalDocumentStore
         if (command.ExecuteNonQuery() != 1)
             throw new InvalidOperationException("The local document is missing.");
         return document with { Source = source };
+    }
+
+    public Guid GetChatEpoch(Guid documentId)
+    {
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO chat_epochs(doc_id, epoch) VALUES ($doc, $epoch)
+            ON CONFLICT(doc_id) DO NOTHING;
+            """;
+        command.Parameters.AddWithValue("$doc", documentId.ToString("D"));
+        command.Parameters.AddWithValue("$epoch", Guid.NewGuid().ToString("D"));
+        command.ExecuteNonQuery();
+        command.CommandText = "SELECT epoch FROM chat_epochs WHERE doc_id = $doc;";
+        var epoch = Guid.ParseExact((string)command.ExecuteScalar()!, "D");
+        transaction.Commit();
+        return epoch;
+    }
+
+    public bool SaveChatTurn(Guid documentId, Guid epoch, ReadingChatTurn turn)
+    {
+        var raw = JsonSerializer.SerializeToUtf8Bytes(turn);
+        try
+        {
+            using var db = Open();
+            using var command = db.CreateCommand();
+            command.CommandText = """
+                INSERT INTO chat_turns(doc_id, request_id, protected_turn)
+                SELECT doc_id, $request, $content FROM chat_epochs WHERE doc_id = $doc AND epoch = $epoch
+                ON CONFLICT(doc_id, request_id) DO NOTHING;
+                """;
+            command.Parameters.AddWithValue("$doc", documentId.ToString("D"));
+            command.Parameters.AddWithValue("$epoch", epoch.ToString("D"));
+            command.Parameters.AddWithValue("$request", turn.RequestId.ToString("D"));
+            command.Parameters.AddWithValue("$content", WindowsDataProtection.Transform(raw, protect: true));
+            return command.ExecuteNonQuery() == 1;
+        }
+        finally { CryptographicOperations.ZeroMemory(raw); }
+    }
+
+    public IReadOnlyList<ReadingChatTurn> ReadRecentChat(Guid documentId, int limit)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 100);
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            SELECT protected_turn FROM chat_turns WHERE doc_id = $doc
+            ORDER BY saved_at DESC LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$doc", documentId.ToString("D"));
+        command.Parameters.AddWithValue("$limit", limit);
+        using var rows = command.ExecuteReader();
+        var turns = new List<ReadingChatTurn>();
+        while (rows.Read())
+        {
+            var ciphertext = rows.GetFieldValue<byte[]>(0);
+            var raw = WindowsDataProtection.Transform(ciphertext, protect: false);
+            try
+            {
+                var turn = JsonSerializer.Deserialize<ReadingChatTurn>(raw)
+                    ?? throw new InvalidDataException("Invalid local reading conversation.");
+                turns.Add(turn);
+            }
+            finally { CryptographicOperations.ZeroMemory(raw); }
+        }
+        turns.Reverse();
+        return turns;
     }
 
     private SqliteConnection Open()

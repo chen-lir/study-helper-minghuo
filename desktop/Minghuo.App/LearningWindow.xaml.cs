@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Security.Cryptography;
+using Microsoft.Data.Sqlite;
 using System.IO;
 using System.Net.Http;
 using System.Text.Json;
@@ -16,6 +18,10 @@ public partial class LearningWindow : Window
     private readonly WindowReadingPipeline pipeline;
     private readonly DocumentImportClient client;
     private readonly VerifiedDocumentIndex index;
+    private readonly LocalDocumentStore library;
+    private readonly CancellationTokenSource closingChat = new();
+    private QuestionAttempt? retryQuestion;
+    private bool asking;
     private CancellationTokenSource? detailRequest;
     private ExplanationReference? detailReference;
     private ReadingLocation? summaryLocation;
@@ -27,12 +33,13 @@ public partial class LearningWindow : Window
     private bool stopping;
     private bool allowClose;
 
-    internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client, VerifiedDocumentIndex index)
+    internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client, VerifiedDocumentIndex index, LocalDocumentStore library)
     {
         this.document = document;
         this.pipeline = pipeline;
         this.client = client;
         this.index = index;
+        this.library = library;
         InitializeComponent();
         DocumentLabel.Text = document.Source.DisplayName;
         var desktop = SystemParameters.WorkArea;
@@ -40,9 +47,11 @@ public partial class LearningWindow : Window
         Top = desktop.Top + 28;
         WindowChoices.ItemsSource = WindowTarget.List();
         Status.Text = "选择阅读窗口。画面和识别文字仅在本机处理。确认位置后，服务根据已上传原文生成要点。";
+        RefreshConversation();
         Closing += OnClosing;
         Closed += (_, _) =>
         {
+            closingChat.Cancel();
             active?.Cancel();
             pipeline.Pause();
             ClearSummary();
@@ -217,6 +226,91 @@ public partial class LearningWindow : Window
         }
     }
 
+    private async void AskClick(object sender, RoutedEventArgs e)
+    {
+        var text = Question.Text.Trim();
+        if (asking || summaryLocation is not ReadingLocation location || text.Length == 0 ||
+            closingChat.IsCancellationRequested)
+            return;
+        asking = true;
+        UpdateActions();
+        QuestionStatus.Text = "正在回答发起位置的问题…";
+        try
+        {
+            var attempt = retryQuestion;
+            if (attempt is null || attempt.Location.AnchorId != location.AnchorId ||
+                attempt.Location.Revision != location.Revision || attempt.Text != text)
+            {
+                attempt = new QuestionAttempt(location, Guid.NewGuid(), library.GetChatEpoch(document.Id),
+                    text, RecentContext(library.ReadRecentChat(document.Id, 3)));
+                retryQuestion = attempt;
+            }
+
+            var result = await client.AskReadingQuestionAsync(attempt.Location, attempt.Id, attempt.Epoch,
+                attempt.Text, attempt.History, closingChat.Token);
+            closingChat.Token.ThrowIfCancellationRequested();
+            var answer = string.Join(Environment.NewLine + Environment.NewLine,
+                result.Sections.Select(section => SectionLabel(section.Label) + Environment.NewLine + section.Text));
+            library.SaveChatTurn(document.Id, attempt.Epoch,
+                new ReadingChatTurn(attempt.Id, attempt.Location.Revision, attempt.Location.AnchorId, attempt.Text, answer));
+            retryQuestion = null;
+            if (Question.Text.Trim() == text)
+                Question.Clear();
+            RefreshConversation();
+            QuestionStatus.Text = "回答已保存在本机。";
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException or
+            JsonException or OperationCanceledException or SqliteException or CryptographicException)
+        {
+            if (!closingChat.IsCancellationRequested)
+                QuestionStatus.Text = "暂时无法完成问题。保留原文和位置后，可再次发送。";
+        }
+        finally
+        {
+            asking = false;
+            if (!closingChat.IsCancellationRequested)
+                UpdateActions();
+        }
+    }
+
+    private void QuestionChanged(object sender, TextChangedEventArgs e)
+    {
+        if (AskButton is not null)
+            UpdateActions();
+    }
+
+    private void RefreshConversation()
+    {
+        var turns = library.ReadRecentChat(document.Id, 12);
+        Conversation.Text = string.Join(Environment.NewLine + Environment.NewLine,
+            turns.Select(turn => PositionText(turn.AnchorId) + " · 提问" + Environment.NewLine + turn.Question
+                + Environment.NewLine + turn.Answer));
+    }
+
+    private static IReadOnlyList<ChatMessage> RecentContext(IReadOnlyList<ReadingChatTurn> turns)
+    {
+        var result = new List<ChatMessage>();
+        var remaining = 6000;
+        foreach (var turn in turns.Reverse())
+        {
+            var question = LimitChatText(turn.Question, 1000);
+            var answer = LimitChatText(turn.Answer, 1000);
+            if (question.Length + answer.Length > remaining)
+                break;
+            result.Add(new ChatMessage("assistant", answer));
+            result.Add(new ChatMessage("user", question));
+            remaining -= question.Length + answer.Length;
+        }
+        result.Reverse();
+        return result;
+    }
+
+    private static string LimitChatText(string text, int limit) => text.Length <= limit ? text :
+        text[..(char.IsHighSurrogate(text[limit - 1]) ? limit - 1 : limit)];
+
+    private sealed record QuestionAttempt(ReadingLocation Location, Guid Id, Guid Epoch, string Text,
+        IReadOnlyList<ChatMessage> History);
+
     private void ReferenceClick(object sender, RoutedEventArgs e)
     {
         if (detailReference is { } reference && summaryLocation?.AnchorId == reference.AnchorId)
@@ -301,6 +395,9 @@ public partial class LearningWindow : Window
         PauseButton.IsEnabled = runningNow && !stopping;
         EndButton.IsEnabled = !stopping;
         DetailButton.IsEnabled = runningNow && !stopping && summaryLocation is not null && detailRequest is null;
+        if (AskButton is not null)
+            AskButton.IsEnabled = runningNow && !stopping && !asking && summaryLocation is not null
+                && !string.IsNullOrWhiteSpace(Question.Text);
         WindowChoices.IsEnabled = !runningNow && !stopping && confirmed is null;
     }
 }
