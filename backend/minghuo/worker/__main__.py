@@ -1,13 +1,27 @@
 import argparse
+import logging
 from pathlib import Path
+from threading import Event, Thread
 from time import sleep
 
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from minghuo.api.app import database_url
+from minghuo.api.explanations import reap_receipts
 
 from .analysis import run_one
+
+logger = logging.getLogger(__name__)
+
+
+def clean_in_background(engine, stopping):
+    while not stopping.is_set():
+        try:
+            reap_receipts(engine)
+        except SQLAlchemyError:
+            logger.warning("Explanation receipt cleanup unavailable")
+        stopping.wait(15)
 
 
 def main():
@@ -23,9 +37,18 @@ def main():
         hide_parameters=True,
         connect_args={"connect_timeout": 3},
     )
+    stopping = Event()
+    cleaner = None
+    if not args.once:
+        cleaner = Thread(
+            target=clean_in_background, args=(engine, stopping), daemon=True
+        )
+        cleaner.start()
     try:
         while True:
             try:
+                if args.once:
+                    reap_receipts(engine)
                 worked = run_one(
                     engine, args.tesseract.resolve() if args.tesseract else None
                 )
@@ -40,6 +63,9 @@ def main():
     except KeyboardInterrupt:
         return 0
     finally:
+        stopping.set()
+        if cleaner is not None:
+            cleaner.join()
         engine.dispose()
 
 

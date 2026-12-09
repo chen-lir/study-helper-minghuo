@@ -18,6 +18,7 @@ from starlette.requests import ClientDisconnect
 from test_parser import docx_bytes, pdf_bytes
 
 from minghuo.api.app import create_app, database_url, load_pepper
+from minghuo.api.explanation_storage import evidence
 from minghuo.api.pipeline_storage import jobs, source_parts
 from minghuo.api.registry import Registry, installations
 from minghuo.worker.analysis import AnalysisError, claim, finish, run_one
@@ -486,3 +487,122 @@ def test_manual_analysis_retry_is_scoped_and_idempotent(registry_db):
             == 409
         )
         assert client.get(base, headers=auth).json()["state"] == "failed"
+
+
+def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
+    owner, stranger, doc_id = uuid4(), uuid4(), uuid4()
+    auth = headers(owner, secrets.token_hex(32))
+    other = headers(stranger, secrets.token_hex(32))
+    source = docx_bytes(
+        "<w:p><w:r><w:t>原文要点和证据</w:t></w:r></w:p><w:p><w:r><w:t>不同段落内容</w:t></w:r></w:p>"
+    )
+    digest = sha256(source).hexdigest()
+    base = f"/v1/documents/{doc_id}"
+    request = {
+        "requestId": str(uuid4()),
+        "kind": "summary",
+        "revision": 1,
+        "location": {"anchorId": "paragraph-1"},
+    }
+    calls = []
+    forged = False
+
+    async def model(texts):
+        calls.append(texts)
+        return [
+            {
+                "text": "这是合成验证要点。",
+                "evidenceSpanIds": ["span-2" if forged else next(iter(texts))],
+            }
+        ]
+
+    with TestClient(create_app(summary_model=model)) as client:
+        for install, credentials in ((owner, auth), (stranger, other)):
+            assert (
+                client.put(
+                    f"/v1/installations/{install}", headers=credentials
+                ).status_code
+                == 201
+            )
+        assert (
+            client.put(
+                base,
+                headers=auth,
+                json={
+                    "displayName": "fixture.docx",
+                    "format": "docx",
+                    "sizeBytes": len(source),
+                    "sha256": digest,
+                    "consentVersion": "v1",
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client.put(
+                base + "/source",
+                headers=dict(auth, **{"X-Content-SHA256": digest}),
+                content=source,
+            ).status_code
+            == 202
+        )
+        assert run_one(registry_db)
+        url = base + "/explanations"
+        assert client.post(url, json=request).status_code == 401
+        assert client.post(url, headers=other, json=request).status_code == 404
+        assert (
+            client.post(
+                url, headers=auth, json=dict(request, question="local fixture")
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(url, headers=auth, json=dict(request, revision=2)).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                url,
+                headers=auth,
+                json=dict(
+                    request,
+                    location={
+                        "anchorId": "paragraph-1",
+                        "spanIds": ["span-2"],
+                    },
+                ),
+            ).status_code
+            == 422
+        )
+        value = client.post(url, headers=auth, json=request)
+        assert value.status_code == 200, value.content
+        assert value.json()["references"][0]["quote"] == "原文要点和证据"
+        assert value.json()["bullets"][0]["evidenceSpanIds"] == ["span-1"]
+        assert client.post(url, headers=auth, json=request).json() == value.json()
+        assert (
+            client.post(
+                url,
+                headers=auth,
+                json=dict(request, location={"anchorId": "paragraph-2"}),
+            ).json()["code"]
+            == "REPLAY_MISMATCH"
+        )
+        assert calls == [{"span-1": "原文要点和证据"}]
+
+        forged = True
+        assert (
+            client.post(
+                url, headers=auth, json=dict(request, requestId=str(uuid4()))
+            ).json()["code"]
+            == "INVALID_MODEL_RESPONSE"
+        )
+
+        forged = False
+        with registry_db.begin() as db:
+            db.execute(evidence.delete())
+        assert (
+            client.post(
+                url, headers=auth, json=dict(request, requestId=str(uuid4()))
+            ).status_code
+            == 200
+        )

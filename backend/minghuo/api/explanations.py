@@ -1,0 +1,142 @@
+import gzip
+import json
+from datetime import timedelta
+from hashlib import sha256
+from io import BytesIO
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import func, select
+
+from .documents import get_document
+from .explanation_storage import evidence
+from .explanation_storage import explanation_receipts as receipts
+from .transfer import TransferError, assemble_source, read_index, scope
+
+SpanId = Annotated[str, StringConstraints(pattern=r"^span-[1-9][0-9]{0,5}$")]
+
+
+class Location(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    anchorId: str = Field(pattern=r"^(page|paragraph)-[1-9][0-9]{0,5}$")
+    spanIds: list[SpanId] = Field(default_factory=list, max_length=6)
+
+
+class SummaryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requestId: UUID
+    revision: int = Field(ge=1, le=999_999_999, strict=True)
+    kind: Literal["summary"]
+    location: Location
+
+
+def load_anchor(db, install_id, doc_id, request):
+    package = read_index(db, install_id, doc_id, request.revision)
+    try:
+        length = package["byte_length"]
+        if package["schema_version"] != 1 or not 0 < length <= 32 * 1024 * 1024:
+            raise ValueError("index bounds")
+        with gzip.GzipFile(fileobj=BytesIO(package["payload"])) as stream:
+            raw = stream.read(length + 1)
+        if len(raw) != length or sha256(raw).hexdigest() != package["digest"]:
+            raise ValueError("index integrity")
+        index = json.loads(raw)
+        if index["docId"] != str(doc_id) or index["revision"] != request.revision:
+            raise ValueError("index identity")
+        anchor = next(
+            (
+                item
+                for item in index["anchors"]
+                if item["id"] == request.location.anchorId
+            ),
+            None,
+        )
+        wanted = list(dict.fromkeys(request.location.spanIds))
+        available = [
+            span["id"]
+            for span in index["spans"]
+            if span["anchorId"] == request.location.anchorId
+        ]
+    except (OSError, EOFError, ValueError, TypeError, KeyError) as exc:
+        raise TransferError(503, "PARSER_UNAVAILABLE") from exc
+    if anchor is None:
+        raise TransferError(404, "ANCHOR_NOT_FOUND")
+    if not available or any(item not in available for item in wanted):
+        raise TransferError(422, "INVALID_LOCATION")
+    return anchor, wanted or available[:6]
+
+
+def reserve_summary(db, install_id, doc_id, request):
+    anchor, ids = load_anchor(db, install_id, doc_id, request)
+    now = db.scalar(select(func.clock_timestamp()))
+    document = scope(receipts, install_id, doc_id)
+    key = document & (receipts.c.request_id == request.requestId)
+    fingerprint = sha256(request.model_dump_json().encode()).hexdigest()
+    db.execute(receipts.delete().where(document, receipts.c.expires_at <= now))
+    current = db.execute(select(receipts).where(key)).mappings().one_or_none()
+    if current:
+        if current["fingerprint"] != fingerprint:
+            raise TransferError(409, "REPLAY_MISMATCH")
+        if current["result"] is None:
+            raise TransferError(409, "REQUEST_IN_PROGRESS")
+        return current["result"], None
+
+    texts = dict(
+        db.execute(
+            select(evidence.c.span_id, evidence.c.text).where(
+                scope(evidence, install_id, doc_id),
+                evidence.c.revision == request.revision,
+                evidence.c.anchor_id == request.location.anchorId,
+                evidence.c.span_id.in_(ids),
+            )
+        ).all()
+    )
+    legacy = None
+    if not texts:
+        doc = get_document(db, install_id, doc_id)
+        if (
+            doc is None
+            or doc["state"] != "ready"
+            or doc["revision"] != request.revision
+        ):
+            raise TransferError(409, "STALE_REVISION")
+        legacy = (doc["format"], assemble_source(db, doc))
+    elif set(texts) != set(ids):
+        raise TransferError(503, "PARSER_UNAVAILABLE")
+    expires = now + timedelta(seconds=35)
+    db.execute(
+        receipts.insert().values(
+            install_id=install_id,
+            doc_id=doc_id,
+            request_id=request.requestId,
+            fingerprint=fingerprint,
+            expires_at=expires,
+        )
+    )
+    return None, (key, expires, anchor, ids, texts, legacy)
+
+
+def finish_summary(db, key, expires, result):
+    condition = (
+        key
+        & (receipts.c.expires_at == expires)
+        & (receipts.c.expires_at > func.clock_timestamp())
+    )
+    updated = db.execute(
+        receipts.update()
+        .where(condition)
+        .values(
+            result=result,
+            expires_at=func.clock_timestamp() + timedelta(minutes=14),
+        )
+    )
+    if updated.rowcount != 1:
+        raise TransferError(409, "REQUEST_IN_PROGRESS")
+
+
+def reap_receipts(engine):
+    with engine.begin() as db:
+        db.execute(
+            receipts.delete().where(receipts.c.expires_at <= func.clock_timestamp())
+        )
