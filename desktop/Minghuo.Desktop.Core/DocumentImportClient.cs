@@ -35,6 +35,7 @@ public sealed record DocumentStatus(
     Guid Id, string DisplayName, string Format, string State, string Stage, int Revision, DateTimeOffset UpdatedAt,
     string? ErrorCode = null, bool Retryable = false);
 
+public sealed record ChatMessage(string Role, string Text);
 public sealed record ExplanationSection(string Label, string Text);
 public sealed record ExplanationReference(string AnchorId, string Label);
 public sealed record ReadingDetail(IReadOnlyList<ExplanationSection> Sections, ExplanationReference? Reference);
@@ -213,9 +214,28 @@ public sealed class DocumentImportClient : IDisposable
         ReadingLocation location, Guid requestId, CancellationToken cancellationToken = default)
     {
         using var json = await ReadExplanationAsync(location, requestId, "detail", cancellationToken);
+        return ParseDetail(json.RootElement, location);
+    }
+
+    public async Task<ReadingDetail> AskReadingQuestionAsync(ReadingLocation location, Guid requestId, Guid chatEpoch,
+        string question, IReadOnlyList<ChatMessage> history, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(question);
+        if (question.Length > 2000 || history.Count > 6 || history.Sum(item => item.Text.Length) > 6000)
+            throw new ArgumentException("The question or its context exceeds the allowed size.");
+        var payload = new
+        {
+            requestId, location.Revision, kind = "question", location = new { location.AnchorId },
+            chatEpoch, question, history
+        };
+        using var json = await ReadExplanationAsync(location, requestId, "question", cancellationToken, payload);
+        return ParseDetail(json.RootElement, location);
+    }
+
+    private static ReadingDetail ParseDetail(JsonElement value, ReadingLocation location)
+    {
         try
         {
-            var value = json.RootElement;
             var sections = value.GetProperty("answerSections").EnumerateArray()
                 .Select(item => new ExplanationSection(item.GetProperty("label").GetString() ?? "",
                     item.GetProperty("text").GetString() ?? "")).ToArray();
@@ -241,15 +261,15 @@ public sealed class DocumentImportClient : IDisposable
     }
 
     private async Task<JsonDocument> ReadExplanationAsync(ReadingLocation location, Guid requestId, string kind,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, object? payload = null)
     {
         using var request = identity.CreateRequest(service, HttpMethod.Post,
             DocumentPath(location.DocumentId) + "/explanations");
-        request.Content = JsonContent.Create(new
+        request.Content = JsonContent.Create(payload ?? new
         {
             requestId, location.Revision, kind, location = new { location.AnchorId }
         }, options: JsonOptions);
-        var timeout = TimeSpan.FromSeconds(kind == "detail" ? 45 : 20);
+        var timeout = TimeSpan.FromSeconds(kind == "summary" ? 20 : 45);
         using var deadline = Deadline(cancellationToken, timeout);
         using var reply = await SendAsync(request, deadline.Token, timeout);
         await using var wire = await reply.Content.ReadAsStreamAsync(deadline.Token);

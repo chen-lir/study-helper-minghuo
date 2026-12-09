@@ -65,14 +65,15 @@ def test_probe_posts_schema_and_validates_reply():
     assert body["stream"] is False
 
 
-@pytest.mark.parametrize("detail", [False, True])
-def test_summary_model_uses_structured_http_contract(detail):
+@pytest.mark.parametrize("kind", ["summary", "detail", "question"])
+def test_reading_model_uses_structured_http_contract(kind):
     from minghuo.api.ollama_summary import (
         OllamaSummary,
         validate_bullets,
         validate_sections,
     )
 
+    detail = kind != "summary"
     captured = []
 
     class LocalModel(BaseHTTPRequestHandler):
@@ -113,7 +114,17 @@ def test_summary_model_uses_structured_http_contract(detail):
             bullets = asyncio.run(
                 OllamaSummary(
                     f"http://127.0.0.1:{local.server_port}", "fixture", detail=detail
-                )(texts)
+                )(
+                    texts,
+                    **(
+                        {
+                            "question": "合成问题",
+                            "history": [{"role": "user", "text": "合成历史"}],
+                        }
+                        if kind == "question"
+                        else {}
+                    ),
+                )
             )
         finally:
             thread.join(timeout=4)
@@ -123,3 +134,9 @@ def test_summary_model_uses_structured_http_contract(detail):
     assert path == "/api/chat"
     assert payload["stream"] is False
     assert "合成模型验证资料" in payload["messages"][1]["content"]
+
+    if kind == "question":
+        context = json.loads(payload["messages"][1]["content"])
+        assert context["question"] == "合成问题"
+        assert context["history"] == [{"role": "user", "text": "合成历史"}]
+        assert "chatEpoch" not in context

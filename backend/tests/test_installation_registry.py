@@ -530,8 +530,24 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
             },
         ]
 
+    questions = []
+
+    async def question_model(texts, *, question, history):
+        questions.append((texts, question, history))
+        return [
+            {
+                "label": "sourceExplanation",
+                "text": "合成追问回答",
+                "evidenceSpanIds": [next(iter(texts))],
+            }
+        ]
+
     with TestClient(
-        create_app(summary_model=model, detail_model=detail_model)
+        create_app(
+            summary_model=model,
+            detail_model=detail_model,
+            question_model=question_model,
+        )
     ) as client:
         for install, credentials in ((owner, auth), (stranger, other)):
             assert (
@@ -646,3 +662,47 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
         )
         assert invalid.status_code == 503
         assert invalid.json()["code"] == "INVALID_MODEL_RESPONSE"
+
+        history = [{"role": "user", "text": "之前的问题"}]
+        question = dict(
+            request,
+            requestId=str(uuid4()),
+            kind="question",
+            question="这段讲了什么？",
+            chatEpoch=str(uuid4()),
+            history=history,
+        )
+        answer = client.post(url, headers=auth, json=question)
+        assert answer.status_code == 200, answer.content
+        assert answer.json()["kind"] == "question"
+        assert answer.json()["references"][0]["anchorId"] == "paragraph-1"
+        assert client.post(url, headers=auth, json=question).json() == answer.json()
+        assert (
+            client.post(
+                url, headers=auth, json=dict(question, question="另一道题")
+            ).json()["code"]
+            == "REPLAY_MISMATCH"
+        )
+        assert (
+            client.post(
+                url, headers=auth, json=dict(question, chatEpoch=None)
+            ).status_code
+            == 422
+        )
+        too_long = [{"role": "user", "text": "x" * 1100}] * 6
+        assert (
+            client.post(
+                url, headers=auth, json=dict(question, history=too_long)
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                url,
+                headers=auth,
+                json=dict(question, history=[{"role": "system", "text": "fixture"}]),
+            ).status_code
+            == 422
+        )
+        assert client.post(url, headers=other, json=question).status_code == 404
+        assert questions == [({"span-1": "原文要点和证据"}, "这段讲了什么？", history)]

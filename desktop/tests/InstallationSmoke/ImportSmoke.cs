@@ -50,6 +50,10 @@ internal static class ImportSmoke
         handler.WrongDetailAnchor = true;
         await MustReject(() => importer.GetReadingDetailAsync(location, Guid.NewGuid()));
         handler.WrongDetailAnchor = false;
+        var answer = await importer.AskReadingQuestionAsync(location, Guid.NewGuid(), Guid.NewGuid(),
+            "Synthetic question", [new ChatMessage("user", "Synthetic history")]);
+        if (answer.Sections.Single().Text != "Synthetic detail" || answer.Reference?.AnchorId != "paragraph-1")
+            throw new InvalidOperationException("The answer was not associated with the captured anchor.");
 
         handler.CorruptDigest = true;
         await MustReject(() => importer.GetIndexAsync(docId, 1));
@@ -141,17 +145,22 @@ internal static class ImportSmoke
             {
                 using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
                 var body = json.RootElement;
-                if (body.EnumerateObject().Count() != 4 ||
+                var kind = body.GetProperty("kind").GetString();
+                if (body.EnumerateObject().Count() != (kind == "question" ? 7 : 4) ||
                     body.GetProperty("location").EnumerateObject().Count() != 1 ||
                     body.GetProperty("location").GetProperty("anchorId").GetString() != "paragraph-1")
                     throw new InvalidOperationException("The explanation transmitted non-location data.");
-                if (body.GetProperty("kind").GetString() == "detail")
+                if (kind == "question" && (body.GetProperty("chatEpoch").GetGuid() == Guid.Empty ||
+                    body.GetProperty("question").GetString() != "Synthetic question" ||
+                    body.GetProperty("history")[0].GetProperty("text").GetString() != "Synthetic history"))
+                    throw new InvalidOperationException("Invalid explicit question context.");
+                if (kind is "detail" or "question")
                     return new HttpResponseMessage(HttpStatusCode.OK)
                     {
                         Content = new StringContent(JsonSerializer.Serialize(new
                         {
                             requestId = body.GetProperty("requestId").GetGuid(),
-                            kind = "detail", revision = 1, location = new { anchorId = "paragraph-1" },
+                            kind, revision = 1, location = new { anchorId = "paragraph-1" },
                             answerSections = new[] { new { label = "sourceExplanation", text = "Synthetic detail" } },
                             references = new[] { new { anchorId = WrongDetailAnchor ? "paragraph-2" : "paragraph-1", label = "第 1 段" } }
                         }))

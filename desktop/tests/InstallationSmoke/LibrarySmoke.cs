@@ -62,6 +62,19 @@ internal static class LibrarySmoke
         var next = reopened.BeginAnalysisRetry(added.Id);
         if (next is null || next == request)
             throw new InvalidOperationException("A later failure reused an already acknowledged request.");
+
+        var epoch = reopened.GetChatEpoch(added.Id);
+        var turn = new ReadingChatTurn(Guid.NewGuid(), 1, "page-7", "Synthetic private question", "Synthetic private answer");
+        if (!reopened.SaveChatTurn(added.Id, epoch, turn) || reopened.SaveChatTurn(added.Id, epoch, turn) ||
+            reopened.SaveChatTurn(added.Id, Guid.NewGuid(), turn with { RequestId = Guid.NewGuid() }))
+            throw new InvalidOperationException("The chat epoch or duplicate request was not enforced.");
+        var reloaded = new LocalDocumentStore(database);
+        if (reloaded.GetChatEpoch(added.Id) != epoch || reloaded.ReadRecentChat(added.Id, 3).Single() != turn)
+            throw new InvalidOperationException("The encrypted chat did not survive reopening.");
+        var onDisk = await File.ReadAllBytesAsync(database);
+        if (onDisk.AsSpan().IndexOf(Encoding.UTF8.GetBytes(turn.Question)) >= 0 ||
+            onDisk.AsSpan().IndexOf(Encoding.UTF8.GetBytes(turn.Answer)) >= 0)
+            throw new InvalidOperationException("Chat plaintext was found in the SQLite data.");
     }
 
     private static async Task VerifyWindowAsync(string directory, string origin)

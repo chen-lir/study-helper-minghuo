@@ -16,6 +16,20 @@
         <ScrollViewer x:Name="DetailPanel" MaxHeight="210" Visibility="Collapsed" Margin="0,0,0,10">
             <TextBlock x:Name="DetailText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
         </ScrollViewer>
+        <Expander Header="追问" Margin="0,0,0,12">
+            <StackPanel Margin="0,8,0,0">
+                <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto">
+                    <TextBlock x:Name="Conversation" TextWrapping="Wrap" AutomationProperties.Name="本机阅读对话" />
+                </ScrollViewer>
+                <TextBox x:Name="Question" TextWrapping="Wrap" MinHeight="34" MaxHeight="90" MaxLength="2000"
+                         TextChanged="QuestionChanged" AutomationProperties.Name="当前阅读问题" Margin="0,8,0,6" />
+                <DockPanel>
+                    <Button x:Name="AskButton" Content="发送问题" Click="AskClick" DockPanel.Dock="Right" Padding="10,4" />
+                    <TextBlock x:Name="QuestionStatus" Text="问题和近期对话将发往明惑服务。"
+                               TextWrapping="Wrap" Margin="0,0,8,0" AutomationProperties.LiveSetting="Polite" />
+                </DockPanel>
+            </StackPanel>
+        </Expander>
         <WrapPanel>
             <Button x:Name="StartButton" Content="确认共享" Click="StartClick" Padding="12,6" Margin="0,0,7,0" />
             <Button x:Name="PauseButton" Content="暂停" Click="PauseClick" Padding="12,6" Margin="0,0,7,0" />

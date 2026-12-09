@@ -6,7 +6,7 @@ from io import BytesIO
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import func, select
 
 from .documents import get_document
@@ -23,12 +23,44 @@ class Location(BaseModel):
     spanIds: list[SpanId] = Field(default_factory=list, max_length=6)
 
 
+class HistoryMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class ExplanationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     requestId: UUID
     revision: int = Field(ge=1, le=999_999_999, strict=True)
-    kind: Literal["summary", "detail"]
+    kind: Literal["summary", "detail", "question"]
     location: Location
+    chatEpoch: UUID | None = None
+    question: str | None = Field(default=None, max_length=2000)
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=6)
+
+    @model_validator(mode="after")
+    def check_question_fields(self):
+        supplied = self.model_fields_set.intersection(
+            ("question", "history", "chatEpoch")
+        )
+        if self.kind != "question":
+            if supplied:
+                raise ValueError("question fields require question kind")
+            return self
+        if (
+            not self.question
+            or not self.question.strip()
+            or self.chatEpoch is None
+            or self.chatEpoch.int == 0
+        ):
+            raise ValueError("a question and chat epoch are required")
+        if sum(len(item.text) for item in self.history) > 6000 or any(
+            not item.text.strip() for item in self.history
+        ):
+            raise ValueError("invalid history")
+        self.question = self.question.strip()
+        return self
 
 
 def load_anchor(db, install_id, doc_id, request):
@@ -72,7 +104,10 @@ def reserve_explanation(db, install_id, doc_id, request):
     now = db.scalar(select(func.clock_timestamp()))
     document = scope(receipts, install_id, doc_id)
     key = document & (receipts.c.request_id == request.requestId)
-    fingerprint = sha256(request.model_dump_json().encode()).hexdigest()
+    excluded = (
+        set() if request.kind == "question" else {"chatEpoch", "question", "history"}
+    )
+    fingerprint = sha256(request.model_dump_json(exclude=excluded).encode()).hexdigest()
     db.execute(receipts.delete().where(document, receipts.c.expires_at <= now))
     current = db.execute(select(receipts).where(key)).mappings().one_or_none()
     if current:
@@ -104,7 +139,7 @@ def reserve_explanation(db, install_id, doc_id, request):
         legacy = (doc["format"], assemble_source(db, doc))
     elif set(texts) != set(ids):
         raise TransferError(503, "PARSER_UNAVAILABLE")
-    expires = now + timedelta(seconds=60 if request.kind == "detail" else 35)
+    expires = now + timedelta(seconds=35 if request.kind == "summary" else 60)
     db.execute(
         receipts.insert().values(
             install_id=install_id,

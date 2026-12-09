@@ -14,7 +14,7 @@ python -m pytest backend/tests -q
 dotnet run --project desktop/tests/InstallationSmoke -c Release -- artifacts/desktop-check
 ~~~
 
-测试包含真实 PostgreSQL 权限、修订校验、重放、索引证据、旧索引兼容和伪造证据拒绝。Ollama HTTP 协议使用本机模拟服务验证，模型质量验收需要实际部署模型。主动问答和知识图谱仍待实现。
+测试包含真实 PostgreSQL 权限、修订校验、重放、索引证据、旧索引兼容和伪造证据拒绝。Ollama HTTP 协议使用本机模拟服务验证，模型质量验收需要实际部署模型。知识图谱和对话清空仍待实现。
 
 ## 详细讲解与原文出处
 
@@ -23,3 +23,11 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release -- artifacts/des
 点击「查看出处」可直接打开已验证的 PDF 物理页或 DOCX 段落。窗口只展示纯文本解释，进入出处预览时不向外部阅读器发送操作。
 
 详细讲解复用 `POST /v1/documents/{docId}/explanations`，请求的 `kind` 为 `detail`，主动调用上限为 45 秒。回执绑定请求 ID 和请求类型。测试覆盖类型混用、补充说明伪造引用、其他锚点引用拒绝与模型 HTTP 结构。
+
+## 主动追问
+
+位置已确认时，可展开「追问」并发送问题。服务收到明确发送的问题、当前文档位置及最近最多六条同文档对话。回答绑定提问时的修订与锚点。翻页或暂停后，完成的回答仍显示在原位置对应的问答记录中。
+
+桌面通过 SQLite 和当前 Windows 用户 DPAPI 保存已完成的问答，重开同一资料后可恢复。一次重试沿用相同的请求 ID。服务端核对文档权限、修订、锚点、历史长度和来源证据，并以短期回执处理相同请求。对话清空及云端删除流程仍待实现。
+
+合成验证包含显式问题与历史字段、重放、跨实例拒绝、回答位置、SQLite 重开与加密，以及模型 HTTP 请求结构。真实 Ollama 模型质量仍需部署验收。
