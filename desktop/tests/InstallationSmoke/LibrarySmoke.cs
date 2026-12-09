@@ -1,10 +1,12 @@
 using System.IO;
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
+using Microsoft.Data.Sqlite;
 using Minghuo.App;
 using Minghuo.Desktop.Core;
 
@@ -108,6 +110,97 @@ internal static class LibrarySmoke
         if (recovered.ReadPendingChatClears().Count != 0 ||
             !recovered.SaveChatTurn(added.Id, nextEpoch, turn with { RequestId = Guid.NewGuid() }))
             throw new InvalidOperationException("Cleanup acknowledgment did not preserve the new epoch.");
+
+        // Reopen a version 4 database with existing documents and chats before removing one.
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            db.Open();
+            using var migration = db.CreateCommand();
+            migration.CommandText = "DROP TABLE document_removals; PRAGMA user_version = 4;";
+            migration.ExecuteNonQuery();
+        }
+        var migrated = new LocalDocumentStore(database);
+        migrated.ClearChat(added.Id);
+        var lateEpoch = migrated.GetChatEpoch(added.Id);
+        migrated.SaveChatTurn(added.Id, lateEpoch, turn);
+        migrated.Remove(added.Id);
+        migrated.Remove(added.Id);
+        migrated.SaveStatus(failure);
+        var afterRemoval = new LocalDocumentStore(database);
+        if (afterRemoval.ReadAll().Single().Id != other.Id || afterRemoval.ReadRecentChat(other.Id, 3).Single() != turn ||
+            afterRemoval.ReadRecentChat(added.Id, 3).Count != 0 || afterRemoval.ReadPendingChatClears().Count != 0 ||
+            afterRemoval.SaveChatTurn(added.Id, lateEpoch, turn) || afterRemoval.BeginAnalysisRetry(added.Id) is not null ||
+            afterRemoval.ReadPendingRemovals().Single() != new PendingDocumentRemoval(added.Id, null))
+            throw new InvalidOperationException("Removal did not leave only the pending identifier and the other document.");
+        if ((await DocumentImportClient.InspectAsync(originalPath)).Sha256 != original.Sha256 ||
+            (await DocumentImportClient.InspectAsync(copy)).Sha256 != original.Sha256)
+            throw new InvalidOperationException("Removing a document changed its original file.");
+
+        using var deletionTransport = new RemovalHandler(added.Id);
+        using var remover = new DocumentImportClient(new Uri(origin), identity, deletionTransport);
+        if (await remover.SyncDocumentRemovalsAsync(afterRemoval, CancellationToken.None) ||
+            afterRemoval.ReadPendingRemovals().Single().OperationId is not null)
+            throw new InvalidOperationException("An offline request cleared the local deletion record.");
+
+        deletionTransport.Mode = "accepted";
+        if (!await remover.SyncDocumentRemovalsAsync(afterRemoval, CancellationToken.None))
+            throw new InvalidOperationException("An accepted deletion failed to synchronize.");
+        afterRemoval = new LocalDocumentStore(database);
+        if (afterRemoval.ReadPendingRemovals().Single().OperationId != deletionTransport.OperationId)
+            throw new InvalidOperationException("Reopening the library lost the server operation ID.");
+
+        deletionTransport.Mode = "proxy404";
+        if (await remover.SyncDocumentRemovalsAsync(afterRemoval, CancellationToken.None) ||
+            afterRemoval.ReadPendingRemovals().Count != 1)
+            throw new InvalidOperationException("A generic 404 was accepted as proof of deletion.");
+
+        deletionTransport.Mode = "deleted";
+        if (!await remover.SyncDocumentRemovalsAsync(afterRemoval, CancellationToken.None) ||
+            afterRemoval.ReadPendingRemovals().Count != 0)
+            throw new InvalidOperationException("The valid deletion receipt was not acknowledged.");
+
+        var expired = afterRemoval.Add(original, "v1");
+        afterRemoval.Remove(expired.Id);
+        afterRemoval.RecordRemovalOperation(expired.Id, Guid.NewGuid());
+        using var expiryTransport = new RemovalHandler(expired.Id) { Mode = "expired" };
+        using var expiryClient = new DocumentImportClient(new Uri(origin), identity, expiryTransport);
+        if (!await expiryClient.SyncDocumentRemovalsAsync(afterRemoval, CancellationToken.None) ||
+            afterRemoval.ReadPendingRemovals().Count != 0)
+            throw new InvalidOperationException("The expired receipt was not cleared after checking document absence.");
+    }
+
+    private sealed class RemovalHandler(Guid documentId) : HttpMessageHandler
+    {
+        public Guid OperationId { get; } = Guid.NewGuid();
+        public string Mode { get; set; } = "offline";
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = $"/v1/documents/{documentId:D}";
+            var target = request.RequestUri?.PathAndQuery;
+            if (request.Content is not null || request.Headers.Authorization is null)
+                throw new InvalidOperationException("Deletion requests must authenticate and send no content.");
+            var response = (Mode, request.Method, target) switch
+            {
+                ("offline", var method, var route) when method == HttpMethod.Delete && route == path =>
+                    new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+                ("accepted", var method, var route) when method == HttpMethod.Delete && route == path =>
+                    new HttpResponseMessage(HttpStatusCode.Accepted)
+                    { Content = JsonContent.Create(new { operationId = OperationId, state = "deleting" }) },
+                ("deleted", var method, var route) when method == HttpMethod.Get && route == path + "/deletion" =>
+                    new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = JsonContent.Create(new { operationId = OperationId, receiptId = OperationId, state = "deleted" }) },
+                ("expired", var method, var route) when method == HttpMethod.Get && route == path =>
+                    new HttpResponseMessage(HttpStatusCode.NotFound)
+                    { Content = JsonContent.Create(new { code = "DOCUMENT_NOT_FOUND" }, mediaType: new("application/problem+json")) },
+                ("proxy404" or "expired", var method, var route) when
+                    (method == HttpMethod.Get && route == path + "/deletion") ||
+                    (route == path && (method == HttpMethod.Delete || method == HttpMethod.Get)) =>
+                    new HttpResponseMessage(HttpStatusCode.NotFound),
+                _ => throw new InvalidOperationException("Unexpected deletion request.")
+            };
+            return Task.FromResult(response);
+        }
     }
 
     private sealed class ChatClearHandler(PendingChatClear pending) : HttpMessageHandler
@@ -144,6 +237,8 @@ internal static class LibrarySmoke
                         grid.SelectedIndex = 0;
                         if (!((Button)window.FindName("ResumeButton")).IsEnabled)
                             throw new InvalidOperationException("The pending document cannot be resumed from the window.");
+                        if (!((Button)window.FindName("RemoveButton")).IsEnabled)
+                            throw new InvalidOperationException("The selected document cannot be removed from the window.");
                         completion.TrySetResult();
                     }
                     catch (Exception error)

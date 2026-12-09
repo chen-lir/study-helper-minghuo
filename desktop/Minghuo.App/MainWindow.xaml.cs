@@ -21,6 +21,9 @@ public partial class MainWindow : Window
     private bool registered;
     private bool busy;
     private bool refreshing;
+    private bool syncingRemovals;
+    private bool removalFailed;
+    private int lastPendingRemovals;
     private string serviceOrigin = "";
 
     private readonly string? configured;
@@ -61,6 +64,7 @@ public partial class MainWindow : Window
             client = new DocumentImportClient(service,
                 InstallationIdentity.LoadOrCreate(Path.Combine(directory, "installation.dpapi")));
             Reload();
+            ShowRemovalStatus();
             Message.Text = Documents.Items.Count == 0 ? "请选择 PDF 或 DOCX 文件。" : "";
             timer.Start();
         }
@@ -233,6 +237,76 @@ public partial class MainWindow : Window
     private async void RefreshClick(object sender, RoutedEventArgs e) =>
         await RunAsync(token => RefreshAsync(all: true, token));
 
+    private async void RemoveClick(object sender, RoutedEventArgs e)
+    {
+        if (Documents.SelectedItem is not DocumentRow row)
+            return;
+        await RunAsync(async token =>
+        {
+            var decision = MessageBox.Show(this,
+                $"移除「{row.Name}」后，明惑将删除本机记录、关联问答、云端原件及分析结果。电脑上保存的原文件会保留。",
+                "确认移除资料", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (decision != MessageBoxResult.Yes)
+                return;
+
+            // The active locator can also hold indexes for other documents in the library.
+            if (learning is not null)
+                await learning.CloseForRemovalAsync();
+            token.ThrowIfCancellationRequested();
+            store!.Remove(row.Document.Id);
+            Reload();
+            Message.Text = "";
+            ShowRemovalStatus();
+            await SyncRemovalsAsync(token);
+        });
+    }
+
+    private async void RetryRemovalClick(object sender, RoutedEventArgs e) =>
+        await RunAsync(SyncRemovalsAsync);
+
+    private async Task SyncRemovalsAsync(CancellationToken token)
+    {
+        if (syncingRemovals || store!.ReadPendingRemovals().Count == 0)
+            return;
+        syncingRemovals = true;
+        UpdateActions();
+        try
+        {
+            await EnsureRegistered(token);
+            removalFailed = !await client!.SyncDocumentRemovalsAsync(store, token);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && IsExpected(error))
+        {
+            removalFailed = true;
+        }
+        finally
+        {
+            syncingRemovals = false;
+            if (!token.IsCancellationRequested)
+            {
+                ShowRemovalStatus();
+                UpdateActions();
+            }
+        }
+    }
+
+    private void ShowRemovalStatus()
+    {
+        var count = store!.ReadPendingRemovals().Count;
+        if (count > 0)
+        {
+            RemovalNotice.Visibility = Visibility.Visible;
+            RetryRemovalButton.Visibility = Visibility.Visible;
+            RemovalMessage.Text = removalFailed ? $"{count} 份资料的云端删除暂未确认，可重试。" : $"{count} 份资料等待云端删除确认。";
+        }
+        else if (lastPendingRemovals > 0)
+        {
+            RetryRemovalButton.Visibility = Visibility.Collapsed;
+            RemovalMessage.Text = "资料删除已完成。";
+        }
+        lastPendingRemovals = count;
+    }
+
     private async void RefreshTick(object? sender, EventArgs e)
     {
         if (busy || refreshing || !IsVisible || store is null || client is null)
@@ -255,6 +329,7 @@ public partial class MainWindow : Window
 
     private async Task RefreshAsync(bool all, CancellationToken token)
     {
+        await SyncRemovalsAsync(token);
         var records = store!.ReadAll().Where(document => all || document.State is "queued" or "parsing" or "graphing").ToArray();
         var pendingChat = store.ReadPendingChatClears();
         if (records.Length == 0 && pendingChat.Count == 0)
@@ -363,6 +438,8 @@ public partial class MainWindow : Window
             Documents.SelectedItem is DocumentRow { Document.State: "ready" };
         PreviewButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "ready" };
+        RemoveButton.IsEnabled = available && Documents.SelectedItem is DocumentRow;
+        RetryRemovalButton.IsEnabled = available && !syncingRemovals;
     }
 
     private void CloseLibrary(object? sender, EventArgs e)

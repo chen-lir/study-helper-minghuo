@@ -44,6 +44,6 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release -- artifacts/des
 
 Worker 定期接手待删除记录。解析、预览和讲解退出后，Worker 在同一数据库事务清理原件分块、索引、解析任务、来源证据和回执。完成后，状态接口返回 `deleted` 和回执标识，重复删除返回 `200`。资料内容请求在七天回执期内返回 `410`。回执仅含标识和时间。
 
-上线前运行 Alembic 迁移 `0007_document_deletion`，并更新 API 和 Worker。桌面端的移除入口、本机索引与历史清理、离线续删，以及 Windows 实机删除验收仍待完成。
+上线前运行 Alembic 迁移 `0007_document_deletion`，并更新 API 和 Worker。桌面移除流程及本机清理见[桌面资料窗口验证](m2-desktop-library.md)。Windows 10 与 Windows 11 实机上的共享中移除及删除时延仍待验收。
 
 合成测试覆盖迟到回答拒绝写回、重放清空、跨实例隔离、本机离线队列重开和云端确认后的收敛。

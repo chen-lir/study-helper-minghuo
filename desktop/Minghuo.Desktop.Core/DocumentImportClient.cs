@@ -231,6 +231,91 @@ public sealed class DocumentImportClient : IDisposable
         }
     }
 
+    public async Task<bool> SyncDocumentRemovalsAsync(LocalDocumentStore store, CancellationToken cancellationToken)
+    {
+        var hasFailure = false;
+        foreach (var pending in store.ReadPendingRemovals())
+        {
+            try
+            {
+                if (!await SyncDocumentRemovalAsync(store, pending, cancellationToken))
+                    hasFailure = true;
+            }
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+                error is (HttpRequestException or IOException or InvalidDataException or OperationCanceledException or JsonException))
+            {
+                hasFailure = true;
+            }
+        }
+        return !hasFailure;
+    }
+
+    private async Task<bool> SyncDocumentRemovalAsync(LocalDocumentStore store, PendingDocumentRemoval pending,
+        CancellationToken cancellationToken)
+    {
+        var path = DocumentPath(pending.DocumentId);
+        using var deadline = Deadline(cancellationToken, TimeSpan.FromSeconds(20));
+        var status = pending.OperationId.HasValue
+            ? await ReadRemovalAsync(HttpMethod.Get, path + "/deletion", deadline.Token) : null;
+        status ??= await ReadRemovalAsync(HttpMethod.Delete, path, deadline.Token);
+        if (status is null)
+        {
+            using var request = identity.CreateRequest(service, HttpMethod.Get, path);
+            using var reply = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (!await IsMissingDocumentAsync(reply, deadline.Token))
+                return false;
+            store.AcknowledgeRemoval(pending.DocumentId);
+            return true;
+        }
+
+        if (pending.OperationId is Guid expected && status.OperationId != expected)
+            throw new InvalidDataException("The document deletion operation changed unexpectedly.");
+        if (status.State == "deleted")
+            store.AcknowledgeRemoval(pending.DocumentId);
+        else if (!pending.OperationId.HasValue)
+            store.RecordRemovalOperation(pending.DocumentId, status.OperationId);
+        return status.ErrorCode is null;
+    }
+
+    private static async Task<bool> IsMissingDocumentAsync(HttpResponseMessage reply, CancellationToken token)
+    {
+        var expected = reply.StatusCode switch
+        {
+            HttpStatusCode.NotFound => "DOCUMENT_NOT_FOUND",
+            HttpStatusCode.Gone => "DOCUMENT_DELETED",
+            _ => null
+        };
+        if (expected is null || reply.Content.Headers.ContentType?.MediaType != "application/problem+json")
+            return false;
+        await using var source = await reply.Content.ReadAsStreamAsync(token);
+        using var data = await ReadBoundedAsync(source, 4096, token);
+        using var problem = await JsonDocument.ParseAsync(data, cancellationToken: token);
+        return problem.RootElement.ValueKind == JsonValueKind.Object &&
+            problem.RootElement.TryGetProperty("code", out var code) &&
+            code.ValueKind == JsonValueKind.String && code.GetString() == expected;
+    }
+
+    private async Task<RemovalStatus?> ReadRemovalAsync(HttpMethod method, string path, CancellationToken token)
+    {
+        using var request = identity.CreateRequest(service, method, path);
+        using var reply = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (reply.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        if (reply.StatusCode != HttpStatusCode.OK && (method != HttpMethod.Delete || reply.StatusCode != HttpStatusCode.Accepted))
+            throw new HttpRequestException("The server could not confirm document deletion.", null, reply.StatusCode);
+
+        await using var source = await reply.Content.ReadAsStreamAsync(token);
+        using var data = await ReadBoundedAsync(source, 4096, token);
+        var status = await JsonSerializer.DeserializeAsync<RemovalStatus>(data, JsonOptions, token);
+        if (status is null || status.OperationId == Guid.Empty || status.State is not ("deleting" or "deleted") ||
+            (status.State == "deleted" && (reply.StatusCode != HttpStatusCode.OK || status.ReceiptId != status.OperationId)) ||
+            (status.State == "deleting" && method == HttpMethod.Delete && reply.StatusCode != HttpStatusCode.Accepted))
+            throw new InvalidDataException("Invalid document deletion status.");
+        return status;
+    }
+
+    private sealed record RemovalStatus(Guid OperationId, string State, Guid? ReceiptId, string? ErrorCode);
+
     public async Task<ReadingDetail> AskReadingQuestionAsync(ReadingLocation location, Guid requestId, Guid chatEpoch,
         string question, IReadOnlyList<ChatMessage> history, CancellationToken cancellationToken = default)
     {

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -30,7 +31,9 @@ internal static class LiveImportSmoke
         using var time = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         await importer.RegisterAsync(time.Token);
         var document = await DocumentImportClient.InspectAsync(args[4], time.Token);
-        var id = Guid.NewGuid();
+        var database = Path.Combine(directory, $"live-{Guid.NewGuid():N}.sqlite3");
+        var library = new LocalDocumentStore(database);
+        var id = library.Add(document, "v1").Id;
         var status = await importer.ImportAsync(id, document, "v1", time.Token);
         while (status.State is "queued" or "parsing" or "graphing")
         {
@@ -47,6 +50,26 @@ internal static class LiveImportSmoke
         if (document.Format == "pdf" && preview is not PdfPagePreview { Png.Length: > 0 } ||
             document.Format == "docx" && preview is not ParagraphPreview { Text.Length: > 0 })
             throw new InvalidOperationException("The live source preview is invalid.");
-        Console.WriteLine("Live HTTPS document import, index, and source preview checks passed.");
+
+        library.Remove(id);
+        library = new LocalDocumentStore(database);
+        while (library.ReadPendingRemovals().Count != 0)
+        {
+            if (!await importer.SyncDocumentRemovalsAsync(library, time.Token))
+                throw new InvalidOperationException("Live cloud removal could not be synchronized.");
+            await Task.Delay(250, time.Token);
+        }
+        if (library.ReadAll().Count != 0 ||
+            (await DocumentImportClient.InspectAsync(args[4], time.Token)).Sha256 != document.Sha256)
+            throw new InvalidOperationException("Live removal changed the source file or left a local record.");
+        try
+        {
+            await importer.GetStatusAsync(id, time.Token);
+            throw new InvalidOperationException("The live service still returns the removed document.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Gone)
+        {
+        }
+        Console.WriteLine("Live HTTPS import, index, source preview, and document removal checks passed.");
     }
 }
