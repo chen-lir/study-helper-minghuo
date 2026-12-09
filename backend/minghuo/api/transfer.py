@@ -5,6 +5,7 @@ from time import monotonic
 from anyio import fail_after, from_thread
 from sqlalchemy import func, select
 
+from .deletion_storage import tombstone
 from .documents import documents
 from .pipeline_storage import PART_SIZE, jobs, packages, source_parts
 from .registry import installations
@@ -32,7 +33,11 @@ def receive(db, install_id, doc_id, length, digest, stream):
         .one_or_none()
     )
     if doc is None:
+        if tombstone(db, install_id, doc_id) is not None:
+            raise TransferError(410, "DOCUMENT_DELETED")
         raise TransferError(404, "DOCUMENT_NOT_FOUND")
+    if doc["state"] == "deleting":
+        raise TransferError(409, "DELETE_PENDING")
     if length != doc["validated_upload_size"] or digest != doc["sha256"]:
         raise TransferError(422, "DIGEST_MISMATCH")
     state = doc["state"]
@@ -141,7 +146,11 @@ def read_index(db, install_id, doc_id, revision):
         )
     ).one_or_none()
     if doc is None:
+        if tombstone(db, install_id, doc_id) is not None:
+            raise TransferError(410, "DOCUMENT_DELETED")
         raise TransferError(404, "DOCUMENT_NOT_FOUND")
+    if doc.state == "deleting":
+        raise TransferError(409, "DELETE_PENDING")
     if doc.state != "ready":
         raise TransferError(409, "INDEX_NOT_READY")
     if revision != doc.revision:

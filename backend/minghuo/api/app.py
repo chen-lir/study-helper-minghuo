@@ -6,7 +6,7 @@ from hashlib import sha256
 from threading import BoundedSemaphore
 from uuid import UUID, uuid4
 
-from anyio import fail_after
+from anyio import CancelScope, fail_after
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -18,6 +18,8 @@ from starlette.requests import ClientDisconnect
 from minghuo.worker.analysis import AnalysisError, parse
 
 from . import documents as docs
+from .deletion import deletion_status, request_deletion
+from .deletion_storage import acquire_reader, tombstone, try_document_lock
 from .explanations import (
     ExplanationRequest,
     clear_chat_epoch,
@@ -185,6 +187,28 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 request, 503, "SERVICE_UNAVAILABLE", "Service unavailable", True
             )
 
+    def authorized_reader(authorization, key):
+        install_id, secret = authorization
+        if not registry.authenticate(install_id, secret):
+            raise TransferError(401, "INVALID_CREDENTIALS")
+        if key is None:
+            raise TransferError(404, "DOCUMENT_NOT_FOUND")
+        reader = acquire_reader(engine, install_id, key)
+        if reader is None:
+            raise TransferError(409, "DELETE_PENDING")
+        try:
+            doc = docs.get_document(reader, install_id, key)
+            if doc is None:
+                if tombstone(reader, install_id, key) is not None:
+                    raise TransferError(410, "DOCUMENT_DELETED")
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            if doc["state"] == "deleting":
+                raise TransferError(409, "DELETE_PENDING")
+        except BaseException:
+            reader.close()
+            raise
+        return reader
+
     @app.put("/v1/documents/{doc_id}")
     async def reserve(request: Request, doc_id: str):
         key = parse_id(doc_id)
@@ -211,6 +235,13 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                     "INVALID_DOCUMENT_METADATA",
                     "Invalid document metadata",
                 )
+            if not try_document_lock(db, install_id, key, shared=True):
+                raise TransferError(409, "DELETE_PENDING")
+            if tombstone(db, install_id, key) is not None:
+                raise TransferError(410, "DOCUMENT_DELETED")
+            prior = docs.get_document(db, install_id, key)
+            if prior is not None and prior["state"] == "deleting":
+                raise TransferError(409, "DELETE_PENDING")
             status, value = docs.reserve_document(db, install_id, key, reservation)
             if status == 409:
                 return problem(
@@ -244,7 +275,11 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
         def operation(db, install_id):
             row = docs.get_document(db, install_id, key) if key is not None else None
             if row is None:
+                if key is not None and tombstone(db, install_id, key) is not None:
+                    raise TransferError(410, "DOCUMENT_DELETED")
                 return problem(request, 404, "DOCUMENT_NOT_FOUND", "Document not found")
+            if row["state"] == "deleting":
+                raise TransferError(409, "DELETE_PENDING")
             value = docs.summary(row)
             tag = (
                 '"'
@@ -327,6 +362,8 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 raise TransferError(404, "DOCUMENT_NOT_FOUND")
             if revision is None:
                 raise TransferError(422, "INVALID_REVISION")
+            if not try_document_lock(db, install_id, key, shared=True):
+                raise TransferError(409, "DELETE_PENDING")
             package = read_index(db, install_id, key, revision)
             tag = '"' + package["digest"] + '"'
             headers = {"ETag": tag, "X-Index-SHA256": package["digest"]}
@@ -356,10 +393,10 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
             install_id, secret = authorization
             if not previews.acquire(blocking=False):
                 raise TransferError(503, "PARSER_UNAVAILABLE")
+            reader = None
             try:
+                reader = authorized_reader(authorization, key)
                 with engine.begin() as db:
-                    if not registry.authenticate_in_transaction(db, install_id, secret):
-                        raise TransferError(401, "INVALID_CREDENTIALS")
                     if (
                         key is None
                         or re.fullmatch(r"(page|paragraph)-[1-9][0-9]{0,5}", anchor_id)
@@ -387,6 +424,8 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                     headers={"X-Content-Type-Options": "nosniff"},
                 )
             finally:
+                if reader is not None:
+                    reader.close()
                 previews.release()
 
         try:
@@ -498,7 +537,9 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 ensure_epoch_current(db, install_id, doc_id, description.chatEpoch)
                 finish_explanation(db, key, expires, result)
 
+        reader = None
         try:
+            reader = await run_in_threadpool(authorized_reader, authorization, doc_id)
             cached, pending = await run_in_threadpool(prepare)
             if cached is not None:
                 return JSONResponse(cached)
@@ -579,7 +620,12 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 request, 503, "SERVICE_UNAVAILABLE", "Explanation unavailable", True
             )
         finally:
-            explanations.release()
+            try:
+                if reader is not None:
+                    with CancelScope(shield=True):
+                        await run_in_threadpool(reader.close)
+            finally:
+                explanations.release()
 
     @app.delete("/v1/documents/{doc_id}/chat-receipts", status_code=204)
     async def clear_chat(request: Request, doc_id: str):
@@ -594,6 +640,44 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 raise TransferError(422, "INVALID_CHAT_EPOCH")
             clear_chat_epoch(db, install_id, key, epoch)
             return Response(status_code=204)
+
+        return await document_operation(request, operation)
+
+    @app.delete("/v1/documents/{doc_id}")
+    async def delete_document(request: Request, doc_id: str):
+        authorization = credentials(request)
+        key = parse_id(doc_id)
+
+        def perform():
+            if authorization is None or not registry.authenticate(*authorization):
+                raise TransferError(401, "INVALID_CREDENTIALS")
+            if key is None:
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            with engine.begin() as db:
+                return request_deletion(db, authorization[0], key)
+
+        try:
+            status, value = await run_in_threadpool(perform)
+            return JSONResponse(value, status_code=status)
+        except TransferError as exc:
+            return problem(request, exc.status, exc.code, "Deletion unavailable")
+        except SQLAlchemyError as exc:
+            if getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03":
+                return problem(
+                    request, 409, "REQUEST_IN_PROGRESS", "Deletion unavailable", True
+                )
+            return problem(
+                request, 503, "SERVICE_UNAVAILABLE", "Deletion unavailable", True
+            )
+
+    @app.get("/v1/documents/{doc_id}/deletion")
+    async def get_deletion(request: Request, doc_id: str):
+        key = parse_id(doc_id)
+
+        def operation(db, install_id):
+            if key is None:
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            return JSONResponse(deletion_status(db, install_id, key))
 
         return await document_operation(request, operation)
 

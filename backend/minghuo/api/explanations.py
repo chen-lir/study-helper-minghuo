@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
+from .deletion_storage import tombstone, try_document_lock
 from .documents import get_document
 from .explanation_storage import evidence, revoked_epochs
 from .explanation_storage import explanation_receipts as receipts
@@ -189,10 +190,14 @@ def ensure_epoch_current(db, install_id, doc_id, epoch):
 
 
 def clear_chat_epoch(db, install_id, doc_id, epoch):
+    if not try_document_lock(db, install_id, doc_id, shared=True):
+        raise TransferError(409, "DELETE_PENDING")
     document = get_document(db, install_id, doc_id)
     if document is None:
+        if tombstone(db, install_id, doc_id) is not None:
+            return
         raise TransferError(404, "DOCUMENT_NOT_FOUND")
-    if document["state"] == "deleted":
+    if document["state"] in ("deleting", "deleted"):
         return
     values = {
         "install_id": install_id,

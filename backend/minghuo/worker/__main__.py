@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from minghuo.api.app import database_url
+from minghuo.api.deletion import purge_deletions
 from minghuo.api.explanations import reap_receipts
 
 from .analysis import run_one
@@ -21,6 +22,10 @@ def clean_in_background(engine, stopping):
             reap_receipts(engine)
         except SQLAlchemyError:
             logger.warning("Explanation receipt cleanup unavailable")
+        try:
+            purge_deletions(engine)
+        except SQLAlchemyError:
+            logger.warning("Document cleanup unavailable")
         stopping.wait(15)
 
 
@@ -49,6 +54,7 @@ def main():
             try:
                 if args.once:
                     reap_receipts(engine)
+                    purge_deletions(engine)
                 worked = run_one(
                     engine, args.tesseract.resolve() if args.tesseract else None
                 )

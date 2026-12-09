@@ -20,8 +20,15 @@ from starlette.requests import ClientDisconnect
 from test_parser import docx_bytes, pdf_bytes
 
 from minghuo.api.app import create_app, database_url, load_pepper
-from minghuo.api.explanation_storage import evidence, explanation_receipts
-from minghuo.api.pipeline_storage import jobs, source_parts
+from minghuo.api.deletion import purge_deletions
+from minghuo.api.deletion_storage import deleted_documents
+from minghuo.api.documents import documents
+from minghuo.api.explanation_storage import (
+    evidence,
+    explanation_receipts,
+    revoked_epochs,
+)
+from minghuo.api.pipeline_storage import jobs, packages, retry_receipts, source_parts
 from minghuo.api.registry import Registry, installations
 from minghuo.worker.analysis import AnalysisError, claim, finish, run_one
 
@@ -61,6 +68,129 @@ def registry_db(monkeypatch):
 
 def headers(install_id, secret):
     return {"X-Installation-Id": str(install_id), "Authorization": f"Bearer {secret}"}
+
+
+def test_document_deletion_waits_for_readers_and_is_scoped(registry_db):
+    install_id, other_id, doc_id = uuid4(), uuid4(), uuid4()
+    auth = headers(install_id, secrets.token_hex(32))
+    outsider = headers(other_id, secrets.token_hex(32))
+    source = docx_bytes("<w:p><w:r><w:t>Synthetic evidence</w:t></w:r></w:p>")
+    digest = sha256(source).hexdigest()
+    path = f"/v1/documents/{doc_id}"
+    metadata = {
+        "displayName": "synthetic.docx",
+        "format": "docx",
+        "sizeBytes": len(source),
+        "sha256": digest,
+        "consentVersion": "v1",
+    }
+    model_started, model_finished = Event(), Event()
+
+    async def blocked_summary(texts):
+        model_started.set()
+        assert await asyncio.to_thread(model_finished.wait, 10)
+        return [{"text": "Synthetic summary", "evidenceSpanIds": [next(iter(texts))]}]
+
+    with TestClient(create_app(summary_model=blocked_summary)) as client:
+        assert (
+            client.put(f"/v1/installations/{install_id}", headers=auth).status_code
+            == 201
+        )
+        assert (
+            client.put(f"/v1/installations/{other_id}", headers=outsider).status_code
+            == 201
+        )
+        assert client.put(path, headers=auth, json=metadata).status_code == 201
+        assert (
+            client.put(
+                path + "/source",
+                headers={**auth, "X-Content-SHA256": digest},
+                content=source,
+            ).status_code
+            == 202
+        )
+        assert run_one(registry_db)
+        index = path + "/index?revision=1"
+        preview = path + "/anchors/paragraph-1/preview?revision=1"
+        status = path + "/deletion"
+        assert client.get(index, headers=auth).status_code == 200
+        assert client.delete(path, headers=outsider).status_code == 404
+        assert client.get(status, headers=auth).status_code == 404
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            explanation = executor.submit(
+                client.post,
+                path + "/explanations",
+                headers=auth,
+                json={
+                    "requestId": str(uuid4()),
+                    "kind": "summary",
+                    "revision": 1,
+                    "location": {"anchorId": "paragraph-1"},
+                },
+            )
+            try:
+                assert model_started.wait(5)
+                accepted = client.delete(path, headers=auth)
+                assert accepted.status_code == 202
+                pending = accepted.json()
+                assert pending["state"] == "deleting"
+                assert client.delete(path, headers=auth).json() == pending
+                purge_deletions(registry_db)
+                assert client.get(status, headers=auth).json() == pending
+                assert client.get(status, headers=outsider).status_code == 404
+                for endpoint in (path, index, preview):
+                    assert client.get(endpoint, headers=auth).status_code == 409
+                listing = client.get("/v1/documents", headers=auth).json()
+                assert not listing["items"]
+                assert client.put(path, headers=auth, json=metadata).status_code == 409
+            finally:
+                model_finished.set()
+            assert explanation.result(timeout=5).status_code == 409
+
+        with registry_db.begin() as db:
+            db.execute(text("ALTER TABLE deleted_documents ADD CHECK (false)"))
+        purge_deletions(registry_db)
+        assert client.get(status, headers=auth).json() == {
+            **pending,
+            "errorCode": "DELETION_RETRY_PENDING",
+        }
+        with registry_db.begin() as db:
+            assert db.scalar(select(func.count()).select_from(source_parts)) > 0
+            assert (
+                db.scalar(select(func.count()).select_from(explanation_receipts)) == 1
+            )
+            db.execute(
+                text(
+                    "ALTER TABLE deleted_documents DROP CONSTRAINT deleted_documents_check"
+                )
+            )
+        purge_deletions(registry_db)
+        result = client.get(status, headers=auth).json()
+        assert result["state"] == "deleted"
+        assert result["receiptId"] == pending["operationId"]
+        assert result["completedAt"] < result["expiresAt"]
+        again = client.delete(path, headers=auth)
+        assert again.status_code == 200
+        assert again.json() == result
+        for endpoint in (path, index, preview):
+            assert client.get(endpoint, headers=auth).status_code == 410
+            assert client.get(endpoint, headers=outsider).status_code == 404
+        assert client.put(path, headers=auth, json=metadata).status_code == 410
+
+        with registry_db.connect() as db:
+            for table in (
+                documents,
+                source_parts,
+                jobs,
+                packages,
+                retry_receipts,
+                evidence,
+                explanation_receipts,
+                revoked_epochs,
+            ):
+                assert db.scalar(select(func.count()).select_from(table)) == 0
+            row = db.execute(select(deleted_documents)).mappings().one()
+            assert (row["expires_at"] - row["completed_at"]).days >= 7
 
 
 def test_registration_replay_scope_and_revocation(registry_db):
