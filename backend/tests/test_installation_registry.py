@@ -516,7 +516,23 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
             }
         ]
 
-    with TestClient(create_app(summary_model=model)) as client:
+    async def detail_model(texts):
+        return [
+            {
+                "label": "sourceExplanation",
+                "text": "这是原文中的依据。",
+                "evidenceSpanIds": [next(iter(texts))],
+            },
+            {
+                "label": "supplement",
+                "text": "这是补充背景。",
+                "evidenceSpanIds": ["span-1"] if forged else [],
+            },
+        ]
+
+    with TestClient(
+        create_app(summary_model=model, detail_model=detail_model)
+    ) as client:
         for install, credentials in ((owner, auth), (stranger, other)):
             assert (
                 client.put(
@@ -606,3 +622,27 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
             ).status_code
             == 200
         )
+
+        detail = dict(request, requestId=str(uuid4()), kind="detail")
+        value = client.post(url, headers=auth, json=detail)
+        assert value.status_code == 200, value.content
+        assert value.json()["kind"] == "detail"
+        assert value.json()["bullets"] == []
+        assert [section["label"] for section in value.json()["answerSections"]] == [
+            "sourceExplanation",
+            "supplement",
+        ]
+        assert value.json()["references"][0]["anchorId"] == "paragraph-1"
+        assert client.post(url, headers=auth, json=detail).json() == value.json()
+        assert (
+            client.post(url, headers=auth, json=dict(detail, kind="summary")).json()[
+                "code"
+            ]
+            == "REPLAY_MISMATCH"
+        )
+        forged = True
+        invalid = client.post(
+            url, headers=auth, json=dict(detail, requestId=str(uuid4()))
+        )
+        assert invalid.status_code == 503
+        assert invalid.json()["code"] == "INVALID_MODEL_RESPONSE"

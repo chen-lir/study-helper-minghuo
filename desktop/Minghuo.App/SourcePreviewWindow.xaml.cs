@@ -13,20 +13,25 @@ public partial class SourcePreviewWindow : Window
     private readonly VerifiedDocumentIndex index;
     private readonly CancellationTokenSource closing = new();
 
-    internal SourcePreviewWindow(DocumentImportClient client, VerifiedDocumentIndex index)
+    internal SourcePreviewWindow(DocumentImportClient client, VerifiedDocumentIndex index, string? anchorId = null)
     {
         this.client = client;
         this.index = index;
         InitializeComponent();
-        Anchors.ItemsSource = index.Payload.GetProperty("anchors").EnumerateArray()
+        var choices = index.Payload.GetProperty("anchors").EnumerateArray()
             .Select(ToChoice).OfType<AnchorChoice>().ToArray();
-        Anchors.SelectedIndex = 0;
+        Anchors.ItemsSource = choices;
+        Anchors.SelectedIndex = anchorId is null ? 0 : Array.FindIndex(choices, choice => choice.Id == anchorId);
+        if (anchorId is not null && Anchors.SelectedIndex >= 0)
+            Loaded += async (_, _) => await ShowSelectedAsync();
         OpenAnchor.IsEnabled = Anchors.SelectedItem is not null;
         Position.Text = OpenAnchor.IsEnabled ? "选择要查看的原文位置。" : "没有可预览的原文位置。";
         Closed += (_, _) => closing.Cancel();
     }
 
-    private async void ShowSelected(object sender, RoutedEventArgs e)
+    private async void ShowSelected(object sender, RoutedEventArgs e) => await ShowSelectedAsync();
+
+    private async Task ShowSelectedAsync()
     {
         if (Anchors.SelectedItem is not AnchorChoice selected)
             return;

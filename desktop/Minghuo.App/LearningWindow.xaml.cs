@@ -15,6 +15,9 @@ public partial class LearningWindow : Window
     private readonly LocalDocument document;
     private readonly WindowReadingPipeline pipeline;
     private readonly DocumentImportClient client;
+    private readonly VerifiedDocumentIndex index;
+    private CancellationTokenSource? detailRequest;
+    private ExplanationReference? detailReference;
     private ReadingLocation? summaryLocation;
     private CancellationTokenSource? summaryRequest;
     private long summaryGeneration;
@@ -24,11 +27,12 @@ public partial class LearningWindow : Window
     private bool stopping;
     private bool allowClose;
 
-    internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client)
+    internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client, VerifiedDocumentIndex index)
     {
         this.document = document;
         this.pipeline = pipeline;
         this.client = client;
+        this.index = index;
         InitializeComponent();
         DocumentLabel.Text = document.Source.DisplayName;
         var desktop = SystemParameters.WorkArea;
@@ -122,11 +126,13 @@ public partial class LearningWindow : Window
             location.DocumentId == summaryLocation.DocumentId && location.Revision == summaryLocation.Revision &&
             location.AnchorId == summaryLocation.AnchorId))
             return;
+        ClearDetail();
         summaryGeneration++;
         summaryLocation = location;
         Summary.Visibility = location is null ? Visibility.Collapsed : Visibility.Visible;
         Summary.Text = location is null ? "" : "正在生成阅读要点…";
         StartLatestSummary();
+        UpdateActions();
     }
 
     private void StartLatestSummary()
@@ -158,17 +164,81 @@ public partial class LearningWindow : Window
             operation.Dispose();
             if (generation != summaryGeneration)
                 StartLatestSummary();
+        UpdateActions();
         }
     }
 
     private void ClearSummary()
     {
         summaryRequest?.Cancel();
+        ClearDetail();
         summaryGeneration++;
         summaryLocation = null;
         Summary.Text = "";
         Summary.Visibility = Visibility.Collapsed;
     }
+
+    private async void DetailClick(object sender, RoutedEventArgs e)
+    {
+        if (summaryLocation is not ReadingLocation location || detailRequest is not null ||
+            active is not { IsCancellationRequested: false } session)
+            return;
+        ClearDetail();
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+        detailRequest = operation;
+        DetailPanel.Visibility = Visibility.Visible;
+        DetailText.Text = "正在生成详细讲解…";
+        UpdateActions();
+        try
+        {
+            var value = await client.GetReadingDetailAsync(location, Guid.NewGuid(), operation.Token);
+            if (!ReferenceEquals(detailRequest, operation) || operation.IsCancellationRequested)
+                return;
+            DetailText.Text = string.Join(Environment.NewLine + Environment.NewLine,
+                value.Sections.Select(section => SectionLabel(section.Label) + Environment.NewLine + section.Text));
+            detailReference = value.Reference;
+            if (detailReference is not null)
+            {
+                ReferenceButton.ToolTip = detailReference.Label;
+                ReferenceButton.Visibility = Visibility.Visible;
+            }
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException or
+            InvalidDataException or JsonException or OperationCanceledException)
+        {
+            if (ReferenceEquals(detailRequest, operation) && !operation.IsCancellationRequested)
+                DetailText.Text = "详细讲解暂不可用，请稍后重试。";
+        }
+        finally
+        {
+            if (ReferenceEquals(detailRequest, operation))
+                detailRequest = null;
+            UpdateActions();
+        }
+    }
+
+    private void ReferenceClick(object sender, RoutedEventArgs e)
+    {
+        if (detailReference is { } reference && summaryLocation?.AnchorId == reference.AnchorId)
+            new SourcePreviewWindow(client, index, reference.AnchorId) { Owner = this }.ShowDialog();
+    }
+
+    private void ClearDetail()
+    {
+        detailRequest?.Cancel();
+        detailRequest = null;
+        detailReference = null;
+        DetailText.Text = "";
+        DetailPanel.Visibility = Visibility.Collapsed;
+        ReferenceButton.Visibility = Visibility.Collapsed;
+    }
+
+    private static string SectionLabel(string label) => label switch
+    {
+        "sourceExplanation" => "原文讲解",
+        "supplement" => "补充解释",
+        _ => "待确认"
+    };
 
     private static string PositionText(string anchorId)
     {
@@ -230,6 +300,7 @@ public partial class LearningWindow : Window
         StartButton.Content = confirmed is not null ? "恢复共享" : "确认共享";
         PauseButton.IsEnabled = runningNow && !stopping;
         EndButton.IsEnabled = !stopping;
+        DetailButton.IsEnabled = runningNow && !stopping && summaryLocation is not null && detailRequest is null;
         WindowChoices.IsEnabled = !runningNow && !stopping && confirmed is null;
     }
 }
