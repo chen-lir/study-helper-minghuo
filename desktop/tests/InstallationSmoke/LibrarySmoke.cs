@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
@@ -75,6 +76,51 @@ internal static class LibrarySmoke
         if (onDisk.AsSpan().IndexOf(Encoding.UTF8.GetBytes(turn.Question)) >= 0 ||
             onDisk.AsSpan().IndexOf(Encoding.UTF8.GetBytes(turn.Answer)) >= 0)
             throw new InvalidOperationException("Chat plaintext was found in the SQLite data.");
+
+        var other = reloaded.Add(original, "v1");
+        var otherEpoch = reloaded.GetChatEpoch(other.Id);
+        reloaded.SaveChatTurn(other.Id, otherEpoch, turn);
+        reloaded.ClearChat(added.Id);
+        var recovered = new LocalDocumentStore(database);
+        var nextEpoch = recovered.GetChatEpoch(added.Id);
+        var pending = recovered.ReadPendingChatClears(added.Id).Single();
+        if (nextEpoch == epoch || pending.Epoch != epoch ||
+            recovered.SaveChatTurn(added.Id, epoch, turn with { RequestId = Guid.NewGuid() }) ||
+            recovered.ReadRecentChat(added.Id, 3).Count != 0 ||
+            recovered.ReadRecentChat(other.Id, 3).Single() != turn)
+            throw new InvalidOperationException("Chat cleanup did not isolate the old epoch and document.");
+
+        var identity = InstallationIdentity.LoadOrCreate(Path.Combine(sourceDirectory, "cleanup-test.dpapi"));
+        using var transport = new ChatClearHandler(pending);
+        using var client = new DocumentImportClient(new Uri(origin), identity, transport);
+        try
+        {
+            await client.SyncChatClearsAsync(recovered, CancellationToken.None);
+            throw new InvalidOperationException("The offline cleanup unexpectedly succeeded.");
+        }
+        catch (HttpRequestException)
+        {
+            if (recovered.ReadPendingChatClears().Single() != pending)
+                throw new InvalidOperationException("Failed cloud cleanup did not retain its receipt.");
+        }
+        transport.Available = true;
+        await client.SyncChatClearsAsync(recovered, CancellationToken.None);
+        if (recovered.ReadPendingChatClears().Count != 0 ||
+            !recovered.SaveChatTurn(added.Id, nextEpoch, turn with { RequestId = Guid.NewGuid() }))
+            throw new InvalidOperationException("Cleanup acknowledgment did not preserve the new epoch.");
+    }
+
+    private sealed class ChatClearHandler(PendingChatClear pending) : HttpMessageHandler
+    {
+        public bool Available { get; set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = $"/v1/documents/{pending.DocumentId:D}/chat-receipts?epoch={pending.Epoch:D}";
+            if (request.Method != HttpMethod.Delete || request.RequestUri?.PathAndQuery != path || request.Content is not null)
+                throw new InvalidOperationException("Cleanup sent more than the document ID and old epoch.");
+            return Task.FromResult(new HttpResponseMessage(Available ? HttpStatusCode.NoContent : HttpStatusCode.ServiceUnavailable));
+        }
     }
 
     private static async Task VerifyWindowAsync(string directory, string origin)

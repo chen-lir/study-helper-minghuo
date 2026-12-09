@@ -11,6 +11,8 @@ public sealed record LocalDocument(
 
 public sealed record ReadingChatTurn(Guid RequestId, int Revision, string AnchorId, string Question, string Answer);
 
+public sealed record PendingChatClear(Guid DocumentId, Guid Epoch);
+
 public sealed class LocalDocumentStore
 {
     private readonly string connectionString;
@@ -82,8 +84,19 @@ public sealed class LocalDocumentStore
                     PRAGMA user_version = 3;
                     """;
                 migration.ExecuteNonQuery();
-                break;
+                goto case 3;
             case 3:
+                migration.CommandText = """
+                    CREATE TABLE chat_clears (
+                        doc_id TEXT NOT NULL REFERENCES documents_local(doc_id) ON DELETE CASCADE,
+                        epoch TEXT NOT NULL,
+                        PRIMARY KEY(doc_id, epoch)
+                    );
+                    PRAGMA user_version = 4;
+                    """;
+                migration.ExecuteNonQuery();
+                break;
+            case 4:
                 break;
             default:
                 throw new InvalidDataException("Unsupported local document database version.");
@@ -207,6 +220,51 @@ public sealed class LocalDocumentStore
         var epoch = Guid.ParseExact((string)command.ExecuteScalar()!, "D");
         transaction.Commit();
         return epoch;
+    }
+
+    public void ClearChat(Guid documentId)
+    {
+        using var db = Open();
+        using var transaction = db.BeginTransaction(deferred: false);
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO chat_clears(doc_id, epoch)
+                SELECT doc_id, epoch FROM chat_epochs WHERE doc_id = $id
+                ON CONFLICT(doc_id, epoch) DO NOTHING;
+            DELETE FROM chat_turns WHERE doc_id = $id;
+            UPDATE chat_epochs SET epoch = $next WHERE doc_id = $id;
+            """;
+        command.Parameters.AddWithValue("$id", documentId.ToString("D"));
+        command.Parameters.AddWithValue("$next", Guid.NewGuid().ToString("D"));
+        command.ExecuteNonQuery();
+        transaction.Commit();
+    }
+
+    public IReadOnlyList<PendingChatClear> ReadPendingChatClears(Guid? documentId = null)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = """
+            SELECT doc_id, epoch FROM chat_clears WHERE ($doc IS NULL OR doc_id = $doc)
+            ORDER BY doc_id, epoch;
+            """;
+        command.Parameters.AddWithValue("$doc", (object?)documentId?.ToString("D") ?? DBNull.Value);
+        using var rows = command.ExecuteReader();
+        var pending = new List<PendingChatClear>();
+        while (rows.Read())
+            pending.Add(new PendingChatClear(Guid.ParseExact(rows.GetString(0), "D"), Guid.ParseExact(rows.GetString(1), "D")));
+        return pending;
+    }
+
+    public void AcknowledgeChatClear(PendingChatClear pending)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "DELETE FROM chat_clears WHERE doc_id = $doc AND epoch = $epoch;";
+        command.Parameters.AddWithValue("$doc", pending.DocumentId.ToString("D"));
+        command.Parameters.AddWithValue("$epoch", pending.Epoch.ToString("D"));
+        command.ExecuteNonQuery();
     }
 
     public bool SaveChatTurn(Guid documentId, Guid epoch, ReadingChatTurn turn)

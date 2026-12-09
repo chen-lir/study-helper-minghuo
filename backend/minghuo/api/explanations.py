@@ -8,9 +8,10 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 
 from .documents import get_document
-from .explanation_storage import evidence
+from .explanation_storage import evidence, revoked_epochs
 from .explanation_storage import explanation_receipts as receipts
 from .transfer import TransferError, assemble_source, read_index, scope
 
@@ -100,6 +101,7 @@ def load_anchor(db, install_id, doc_id, request):
 
 
 def reserve_explanation(db, install_id, doc_id, request):
+    ensure_epoch_current(db, install_id, doc_id, request.chatEpoch)
     anchor, ids = load_anchor(db, install_id, doc_id, request)
     now = db.scalar(select(func.clock_timestamp()))
     document = scope(receipts, install_id, doc_id)
@@ -146,6 +148,7 @@ def reserve_explanation(db, install_id, doc_id, request):
             doc_id=doc_id,
             request_id=request.requestId,
             fingerprint=fingerprint,
+            chat_epoch=request.chatEpoch,
             expires_at=expires,
         )
     )
@@ -170,8 +173,48 @@ def finish_explanation(db, key, expires, result):
         raise TransferError(409, "REQUEST_IN_PROGRESS")
 
 
+def ensure_epoch_current(db, install_id, doc_id, epoch):
+    if (
+        epoch is not None
+        and db.scalar(
+            select(revoked_epochs.c.epoch).where(
+                scope(revoked_epochs, install_id, doc_id),
+                revoked_epochs.c.epoch == epoch,
+                revoked_epochs.c.expires_at > func.clock_timestamp(),
+            )
+        )
+        is not None
+    ):
+        raise TransferError(409, "CHAT_EPOCH_REVOKED")
+
+
+def clear_chat_epoch(db, install_id, doc_id, epoch):
+    document = get_document(db, install_id, doc_id)
+    if document is None:
+        raise TransferError(404, "DOCUMENT_NOT_FOUND")
+    if document["state"] == "deleted":
+        return
+    values = {
+        "install_id": install_id,
+        "doc_id": doc_id,
+        "epoch": epoch,
+        "expires_at": func.clock_timestamp() + timedelta(days=7),
+    }
+    db.execute(insert(revoked_epochs).values(**values).on_conflict_do_nothing())
+    db.execute(
+        receipts.delete().where(
+            scope(receipts, install_id, doc_id), receipts.c.chat_epoch == epoch
+        )
+    )
+
+
 def reap_receipts(engine):
     with engine.begin() as db:
         db.execute(
             receipts.delete().where(receipts.c.expires_at <= func.clock_timestamp())
+        )
+        db.execute(
+            revoked_epochs.delete().where(
+                revoked_epochs.c.expires_at <= func.clock_timestamp()
+            )
         )

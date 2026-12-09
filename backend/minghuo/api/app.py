@@ -18,7 +18,13 @@ from starlette.requests import ClientDisconnect
 from minghuo.worker.analysis import AnalysisError, parse
 
 from . import documents as docs
-from .explanations import ExplanationRequest, finish_explanation, reserve_explanation
+from .explanations import (
+    ExplanationRequest,
+    clear_chat_epoch,
+    ensure_epoch_current,
+    finish_explanation,
+    reserve_explanation,
+)
 from .ollama_summary import OllamaSummary, validate_bullets, validate_sections
 from .preview import preview_anchor, render_preview
 from .registry import Registry
@@ -489,6 +495,7 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                     or doc["revision"] != description.revision
                 ):
                     raise TransferError(409, "STALE_REVISION")
+                ensure_epoch_current(db, install_id, doc_id, description.chatEpoch)
                 finish_explanation(db, key, expires, result)
 
         try:
@@ -573,5 +580,21 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
             )
         finally:
             explanations.release()
+
+    @app.delete("/v1/documents/{doc_id}/chat-receipts", status_code=204)
+    async def clear_chat(request: Request, doc_id: str):
+        key = parse_id(doc_id)
+        epochs = request.query_params.getlist("epoch")
+        epoch = parse_id(epochs[0]) if len(epochs) == 1 else None
+
+        def operation(db, install_id):
+            if key is None:
+                raise TransferError(404, "DOCUMENT_NOT_FOUND")
+            if epoch is None:
+                raise TransferError(422, "INVALID_CHAT_EPOCH")
+            clear_chat_epoch(db, install_id, key, epoch)
+            return Response(status_code=204)
+
+        return await document_operation(request, operation)
 
     return app

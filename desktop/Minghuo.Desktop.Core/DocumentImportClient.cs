@@ -217,6 +217,20 @@ public sealed class DocumentImportClient : IDisposable
         return ParseDetail(json.RootElement, location);
     }
 
+    public async Task SyncChatClearsAsync(LocalDocumentStore store, CancellationToken cancellationToken,
+        Guid? documentId = null)
+    {
+        foreach (var pending in store.ReadPendingChatClears(documentId))
+        {
+            using var request = identity.CreateRequest(service, HttpMethod.Delete,
+                $"{DocumentPath(pending.DocumentId)}/chat-receipts?epoch={pending.Epoch:D}");
+            using var reply = await SendAsync(request, cancellationToken);
+            if (reply.StatusCode != HttpStatusCode.NoContent)
+                throw new InvalidDataException("The server did not confirm chat cleanup.");
+            store.AcknowledgeChatClear(pending);
+        }
+    }
+
     public async Task<ReadingDetail> AskReadingQuestionAsync(ReadingLocation location, Guid requestId, Guid chatEpoch,
         string question, IReadOnlyList<ChatMessage> history, CancellationToken cancellationToken = default)
     {
