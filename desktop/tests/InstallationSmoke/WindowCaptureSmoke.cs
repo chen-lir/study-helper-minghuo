@@ -22,8 +22,16 @@ internal static class WindowCaptureSmoke
                 ShowActivated = false, ShowInTaskbar = false,
                 Background = new SolidColorBrush(Color.FromRgb(36, 112, 205))
             };
+            var redraw = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+            var alternate = false;
+            redraw.Tick += (_, _) =>
+            {
+                alternate = !alternate;
+                window.Background = new SolidColorBrush(Color.FromRgb(36, 112, alternate ? (byte)207 : (byte)205));
+            };
             window.Loaded += async (_, _) =>
             {
+                redraw.Start();
                 try
                 {
                     var hwnd = new WindowInteropHelper(window).Handle;
@@ -73,6 +81,7 @@ internal static class WindowCaptureSmoke
                 }
                 finally
                 {
+                    redraw.Stop();
                     if (window.IsLoaded)
                         window.Close();
                     Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Background);

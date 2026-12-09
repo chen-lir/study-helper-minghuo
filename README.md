@@ -40,7 +40,7 @@ dotnet restore Minghuo.sln --locked-mode
 dotnet run --project desktop/Minghuo.App -c Release
 ~~~
 
-可运行 WPF 窗口、SQLite 与 DPAPI 验证程序，命令见 [桌面资料窗口验证](docs/review/m2-desktop-library.md)。
+可运行 WPF 窗口、SQLite 与 DPAPI 验证程序，命令见 [桌面资料窗口验证](docs/review/m2-desktop-library.md)。已分析资料可启动本机阅读定位，Tesseract 配置及选窗步骤见 [阅读定位验证](docs/review/m3-reading-locator.md)。
 
 ## 协作
 

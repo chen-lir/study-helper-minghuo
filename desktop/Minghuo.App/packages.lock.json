@@ -1,7 +1,7 @@
 {
   "version": 1,
   "dependencies": {
-    "net10.0-windows7.0": {
+    "net10.0-windows10.0.19041": {
       "Microsoft.Data.Sqlite": {
         "type": "Transitive",
         "resolved": "10.0.15",
@@ -52,6 +52,9 @@
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.15, 10.0.15]"
         }
+      },
+      "minghuo.windows": {
+        "type": "Project"
       }
     }
   }
