@@ -8,6 +8,7 @@ from pathlib import Path
 
 from minghuo.parser.process import parser_environment
 
+from .deletion_storage import tombstone
 from .documents import get_document
 from .transfer import TransferError, assemble_source, read_index
 
@@ -20,6 +21,8 @@ PNG = b"\x89PNG\r\n\x1a\n"
 def preview_anchor(db, install_id, doc_id, revision, anchor_id):
     doc = get_document(db, install_id, doc_id)
     if doc is None:
+        if tombstone(db, install_id, doc_id) is not None:
+            raise TransferError(410, "DOCUMENT_DELETED")
         raise TransferError(404, "DOCUMENT_NOT_FOUND")
     if doc["state"] == "deleted":
         raise TransferError(410, "DOCUMENT_DELETED")

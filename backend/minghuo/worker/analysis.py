@@ -14,6 +14,7 @@ from threading import Event, Thread
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from minghuo.api.deletion_storage import acquire_reader
 from minghuo.api.documents import documents
 from minghuo.api.explanation_storage import evidence
 from minghuo.api.pipeline_storage import jobs, packages
@@ -177,7 +178,19 @@ def renew(engine, key, stopped):
 def load_source(engine, key):
     _, document = filters(key)
     with engine.connect() as db:
-        doc = db.execute(select(documents).where(document)).mappings().one()
+        doc = (
+            db.execute(
+                select(documents).where(
+                    document,
+                    documents.c.state == "parsing",
+                    documents.c.fence == key["claim_fence"],
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if doc is None:
+            raise AnalysisError("DOCUMENT_STATE_CONFLICT")
         try:
             return doc["format"], assemble_source(db, doc)
         except TransferError as exc:
@@ -374,6 +387,9 @@ def run_one(engine, tesseract=None):
     key = claim(engine)
     if key is None:
         return False
+    reader = acquire_reader(engine, key["install_id"], key["doc_id"])
+    if reader is None:
+        return True
     stopped = Event()
     heartbeat = Thread(target=renew, args=(engine, key, stopped), daemon=True)
     heartbeat.start()
@@ -388,4 +404,5 @@ def run_one(engine, tesseract=None):
     finally:
         stopped.set()
         heartbeat.join()
+        reader.close()
     return True

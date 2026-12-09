@@ -40,6 +40,7 @@ documents = Table(
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("fence", Integer, nullable=False, server_default="0"),
     Column("error_code", String(64)),
+    Column("deletion_id", Uuid),
     Column(
         "created_at", DateTime(timezone=True), nullable=False, server_default=func.now()
     ),
@@ -128,7 +129,9 @@ def reserve_document(db, install_id: UUID, doc_id: UUID, reservation: Reservatio
 
 
 def list_documents(db, install_id: UUID, limit: int, after: UUID | None):
-    query = select(documents).where(documents.c.install_id == install_id)
+    query = select(documents).where(
+        documents.c.install_id == install_id, documents.c.state != "deleting"
+    )
     if after is not None:
         query = query.where(documents.c.doc_id > after)
     rows = (
