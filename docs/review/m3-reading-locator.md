@@ -11,10 +11,22 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- ar
 python -m pytest backend/tests/test_index_features.py -q
 ~~~
 
-合成测试覆盖中英及增补平面汉字的 Python/.NET 归一化一致性、双页歧义、重复页眉页脚特征、跨文档冲突、缺少身份凭据、位置切换、DOCX 锚点和过期采样。双 Windows 阅读器的真实选窗、WGC 采集与窗口身份识别仍待联调。
+合成测试覆盖中英及增补平面汉字的 Python/.NET 归一化一致性、双页歧义、重复页眉页脚特征、跨文档冲突、缺少身份凭据、位置切换、DOCX 锚点和过期采样。WGC 原生采集已通过 Windows 11 合成窗口测试。资料窗口接线、真实文档身份识别和双 Windows 阅读器联调仍待完成。
 
 ## 窗口 OCR 链路
 
 画面输入使用 PNG 和 32×32 灰度缩略图。在当前共享代数中，稳定检测以 4 Hz 采样。达到 1200 ms 的稳定时间后才调用 Tesseract。窗口不可用、画面变化或暂停会撤销当前位置并废弃旧 OCR。OCR 进程仅在本机通过标准输入和输出处理画面，设有 2 秒和 1 MiB 输出上限。TSV 词框合并为正文行并排除边缘工具栏区域。
 
 设置 `MINGHUO_TEST_TESSERACT` 为 Tesseract 5 的可执行文件路径，`MINGHUO_TEST_TESSDATA` 为包含 `chi_sim.traineddata` 与 `eng.traineddata` 的目录，然后运行上面的桌面冒烟测试。测试生成合成双语画面，验证实际 OCR 进程、TSV 行合并以及画面变化、失联、暂停和延迟结果抑制。没有配置这两个变量时，运行 TSV 与会话状态的合成测试。
+
+## 原生单窗口采集
+
+候选列表包含可见的非工具窗口，并排除本程序窗口与系统桌面。采集核心记录 HWND、PID 和进程启动时间，在启动和取帧前后核对窗口身份。采集使用 Windows Graphics Capture 的 `CreateForWindow` 与无调度器帧池。保留系统共享边框，禁用光标捕获。
+
+原型使用 `SoftwareBitmap` 从 D3D 表面读回画面，在内存中生成最长边不超过 1920 像素的 PNG 和 32×32 灰度缩略图。该读回方案的性能及与专用 staging texture 的取舍仍需在双 Windows 验收环境实测。[单窗口 API](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow) · [SoftwareBitmap 读回](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.imaging.softwarebitmap.createcopyfromsurfaceasync)
+
+在 Windows 桌面会话中运行以下命令。验证程序只捕获它创建的合成窗口，检查真实像素、尺寸变化、释放后重新采集与关闭窗口后的停止行为。捕获结果仅在内存中检查。
+
+~~~powershell
+dotnet run --project desktop/tests/InstallationSmoke -c Release -- --wgc
+~~~

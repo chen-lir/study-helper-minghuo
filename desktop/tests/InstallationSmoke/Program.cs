@@ -1,6 +1,12 @@
 using System.Net;
 using Minghuo.Desktop.Core;
 
+if (args is ["--wgc"])
+{
+    await WindowCaptureSmoke.RunAsync();
+    return;
+}
+
 if (args is [ "--live", _, _, _, _ ])
 {
     await LiveImportSmoke.RunAsync(args);
