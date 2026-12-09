@@ -29,6 +29,7 @@
             <Button x:Name="RetryAnalysisButton" Content="重试分析" Click="RetryAnalysisClick" />
             <Button x:Name="LearnButton" Content="阅读定位" Click="LearnClick" />
             <Button x:Name="PreviewButton" Content="查看原文" Click="PreviewClick" />
+            <Button x:Name="RemoveButton" Content="移除资料" Click="RemoveClick" />
         </WrapPanel>
         <DataGrid x:Name="Documents" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
                   SelectionMode="Single" SelectionChanged="SelectionChanged"
@@ -43,7 +44,14 @@
                 <DataGridTextColumn Header="更新时间" Binding="{Binding LocalTime}" Width="160" />
             </DataGrid.Columns>
         </DataGrid>
-        <TextBlock x:Name="Message" Grid.Row="3" Margin="0,14,0,0" TextWrapping="Wrap"
-                   Foreground="#334A61" AutomationProperties.LiveSetting="Polite" />
+        <StackPanel Grid.Row="3" Margin="0,14,0,0">
+            <TextBlock x:Name="Message" TextWrapping="Wrap" Foreground="#334A61"
+                       AutomationProperties.LiveSetting="Polite" />
+            <StackPanel x:Name="RemovalNotice" Orientation="Horizontal" Visibility="Collapsed">
+                <TextBlock x:Name="RemovalMessage" VerticalAlignment="Center" Margin="0,0,12,0"
+                           AutomationProperties.LiveSetting="Polite" />
+                <Button x:Name="RetryRemovalButton" Content="重试删除" Click="RetryRemovalClick" />
+            </StackPanel>
+        </StackPanel>
     </Grid>
 </Window>

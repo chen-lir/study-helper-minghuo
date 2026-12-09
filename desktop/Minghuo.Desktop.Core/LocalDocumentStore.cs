@@ -12,6 +12,7 @@ public sealed record LocalDocument(
 public sealed record ReadingChatTurn(Guid RequestId, int Revision, string AnchorId, string Question, string Answer);
 
 public sealed record PendingChatClear(Guid DocumentId, Guid Epoch);
+public sealed record PendingDocumentRemoval(Guid DocumentId, Guid? OperationId);
 
 public sealed class LocalDocumentStore
 {
@@ -95,8 +96,18 @@ public sealed class LocalDocumentStore
                     PRAGMA user_version = 4;
                     """;
                 migration.ExecuteNonQuery();
-                break;
+                goto case 4;
             case 4:
+                migration.CommandText = """
+                    CREATE TABLE document_removals (
+                        doc_id TEXT PRIMARY KEY,
+                        operation_id TEXT
+                    );
+                    PRAGMA user_version = 5;
+                    """;
+                migration.ExecuteNonQuery();
+                break;
+            case 5:
                 break;
             default:
                 throw new InvalidDataException("Unsupported local document database version.");
@@ -149,6 +160,58 @@ public sealed class LocalDocumentStore
                 rows.IsDBNull(9) ? null : rows.GetString(9), rows.GetBoolean(10)));
         }
         return documents;
+    }
+
+    public void Remove(Guid documentId)
+    {
+        using var db = Open();
+        using var transaction = db.BeginTransaction(deferred: false);
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("$id", documentId.ToString("D"));
+        command.CommandText = """
+            INSERT INTO document_removals(doc_id)
+                SELECT doc_id FROM documents_local WHERE doc_id = $id
+                ON CONFLICT(doc_id) DO NOTHING;
+            DELETE FROM documents_local WHERE doc_id = $id;
+            """;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        command.Transaction = null;
+        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+        command.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<PendingDocumentRemoval> ReadPendingRemovals()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT doc_id, operation_id FROM document_removals ORDER BY doc_id;";
+        using var rows = command.ExecuteReader();
+        var pending = new List<PendingDocumentRemoval>();
+        while (rows.Read())
+            pending.Add(new PendingDocumentRemoval(Guid.ParseExact(rows.GetString(0), "D"),
+                rows.IsDBNull(1) ? null : Guid.ParseExact(rows.GetString(1), "D")));
+        return pending;
+    }
+
+    internal void RecordRemovalOperation(Guid documentId, Guid operationId)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "UPDATE document_removals SET operation_id = $operation WHERE doc_id = $id;";
+        command.Parameters.AddWithValue("$operation", operationId.ToString("D"));
+        command.Parameters.AddWithValue("$id", documentId.ToString("D"));
+        command.ExecuteNonQuery();
+    }
+
+    internal void AcknowledgeRemoval(Guid documentId)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "DELETE FROM document_removals WHERE doc_id = $id;";
+        command.Parameters.AddWithValue("$id", documentId.ToString("D"));
+        command.ExecuteNonQuery();
     }
 
     public void SaveStatus(DocumentStatus status)

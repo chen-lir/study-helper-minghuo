@@ -33,7 +33,9 @@ public partial class LearningWindow : Window
     private CancellationTokenSource? active;
     private Task? running;
     private bool stopping;
+    private TaskCompletionSource? stopCompletion;
     private bool allowClose;
+    private bool closed;
 
     internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client, VerifiedDocumentIndex index, LocalDocumentStore library)
     {
@@ -53,6 +55,7 @@ public partial class LearningWindow : Window
         Closing += OnClosing;
         Closed += (_, _) =>
         {
+            closed = true;
             closingChat.Cancel();
             active?.Cancel();
             pipeline.Pause();
@@ -410,10 +413,27 @@ public partial class LearningWindow : Window
         Close();
     }
 
+    internal async Task CloseForRemovalAsync()
+    {
+        IsEnabled = false;
+        closingChat.Cancel();
+        await StopAsync();
+        if (!closed)
+        {
+            allowClose = true;
+            Close();
+        }
+    }
+
     private async Task StopAsync()
     {
-        if (stopping)
+        if (stopCompletion is { } pending)
+        {
+            await pending.Task;
             return;
+        }
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        stopCompletion = completion;
         stopping = true;
         var task = running;
         active?.Cancel();
@@ -433,6 +453,8 @@ public partial class LearningWindow : Window
         {
             Status.Text = "已暂停 · 当前未共享";
             stopping = false;
+            stopCompletion = null;
+            completion.SetResult();
             UpdateActions();
         }
     }
