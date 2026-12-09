@@ -13,9 +13,15 @@
                    AutomationProperties.LiveSetting="Polite" />
         <TextBlock x:Name="Summary" TextWrapping="Wrap" Margin="0,0,0,12"
                    Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+        <ScrollViewer x:Name="DetailPanel" MaxHeight="210" Visibility="Collapsed" Margin="0,0,0,10">
+            <TextBlock x:Name="DetailText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+        </ScrollViewer>
         <WrapPanel>
             <Button x:Name="StartButton" Content="确认共享" Click="StartClick" Padding="12,6" Margin="0,0,7,0" />
             <Button x:Name="PauseButton" Content="暂停" Click="PauseClick" Padding="12,6" Margin="0,0,7,0" />
+            <Button x:Name="DetailButton" Content="详细讲解" Click="DetailClick" Padding="12,6" Margin="0,0,7,0" />
+            <Button x:Name="ReferenceButton" Content="查看出处" Click="ReferenceClick"
+                    Visibility="Collapsed" Padding="12,6" Margin="0,0,7,0" />
             <Button x:Name="EndButton" Content="结束" Click="EndClick" Padding="12,6" />
         </WrapPanel>
     </StackPanel>

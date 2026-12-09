@@ -65,8 +65,13 @@ def test_probe_posts_schema_and_validates_reply():
     assert body["stream"] is False
 
 
-def test_summary_model_uses_structured_http_contract():
-    from minghuo.api.ollama_summary import OllamaSummary, validate_bullets
+@pytest.mark.parametrize("detail", [False, True])
+def test_summary_model_uses_structured_http_contract(detail):
+    from minghuo.api.ollama_summary import (
+        OllamaSummary,
+        validate_bullets,
+        validate_sections,
+    )
 
     captured = []
 
@@ -74,7 +79,19 @@ def test_summary_model_uses_structured_http_contract():
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             captured.append((self.path, payload))
-            result = {"bullets": [{"text": "测试要点", "evidenceSpanIds": ["span-1"]}]}
+            result = (
+                {
+                    "answerSections": [
+                        {
+                            "label": "sourceExplanation",
+                            "text": "原文解释",
+                            "evidenceSpanIds": ["span-1"],
+                        }
+                    ]
+                }
+                if detail
+                else {"bullets": [{"text": "测试要点", "evidenceSpanIds": ["span-1"]}]}
+            )
             body = json.dumps(
                 {
                     "done": True,
@@ -94,11 +111,14 @@ def test_summary_model_uses_structured_http_contract():
         texts = {"span-1": "合成模型验证资料"}
         try:
             bullets = asyncio.run(
-                OllamaSummary(f"http://127.0.0.1:{local.server_port}", "fixture")(texts)
+                OllamaSummary(
+                    f"http://127.0.0.1:{local.server_port}", "fixture", detail=detail
+                )(texts)
             )
         finally:
             thread.join(timeout=4)
-        assert validate_bullets(bullets, texts) == bullets
+        validate = validate_sections if detail else validate_bullets
+        assert validate(bullets, texts) == bullets
     path, payload = captured[0]
     assert path == "/api/chat"
     assert payload["stream"] is False

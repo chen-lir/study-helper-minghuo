@@ -18,8 +18,8 @@ from starlette.requests import ClientDisconnect
 from minghuo.worker.analysis import AnalysisError, parse
 
 from . import documents as docs
-from .explanations import SummaryRequest, finish_summary, reserve_summary
-from .ollama_summary import OllamaSummary, validate_bullets
+from .explanations import ExplanationRequest, finish_explanation, reserve_explanation
+from .ollama_summary import OllamaSummary, validate_bullets, validate_sections
 from .preview import preview_anchor, render_preview
 from .registry import Registry
 from .retry import retry_analysis
@@ -85,7 +85,7 @@ def problem(request: Request, status: int, code: str, title: str, retryable=Fals
     )
 
 
-def create_app(summary_model=None) -> FastAPI:
+def create_app(summary_model=None, detail_model=None) -> FastAPI:
     pepper = load_pepper()
     engine = create_engine(
         database_url(),
@@ -97,9 +97,12 @@ def create_app(summary_model=None) -> FastAPI:
     registry = Registry(engine, pepper)
     previews = BoundedSemaphore(2)
     explanations = BoundedSemaphore(2)
-    model = summary_model or OllamaSummary(
-        os.environ.get("OLLAMA_BASE_URL"), os.environ.get("OLLAMA_MODEL")
+    model_url, model_name = (
+        os.environ.get("OLLAMA_BASE_URL"),
+        os.environ.get("OLLAMA_MODEL"),
     )
+    summary = summary_model or OllamaSummary(model_url, model_name)
+    detailed = detail_model or OllamaSummary(model_url, model_name, detail=True)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -441,7 +444,7 @@ def create_app(summary_model=None) -> FastAPI:
         return JSONResponse({"state": state}, status_code=202)
 
     @app.post("/v1/documents/{doc_id}/explanations")
-    async def summarize(request: Request, doc_id: str):
+    async def explain(request: Request, doc_id: str):
         authorization = credentials(request)
         if authorization is None:
             return problem(request, 401, "INVALID_CREDENTIALS", "Invalid credentials")
@@ -452,7 +455,7 @@ def create_app(summary_model=None) -> FastAPI:
                 return problem(request, 413, "LIMIT_EXCEEDED", "Request body too large")
             payload.extend(chunk)
         try:
-            description = SummaryRequest.model_validate_json(payload)
+            description = ExplanationRequest.model_validate_json(payload)
             if description.requestId.int == 0:
                 raise ValueError("empty request ID")
         except ValueError:
@@ -471,7 +474,7 @@ def create_app(summary_model=None) -> FastAPI:
                     raise TransferError(401, "INVALID_CREDENTIALS")
                 if doc_id is None:
                     raise TransferError(404, "DOCUMENT_NOT_FOUND")
-                return reserve_summary(db, install_id, doc_id, description)
+                return reserve_explanation(db, install_id, doc_id, description)
 
         def persist(key, expires, result):
             install_id, secret = authorization
@@ -485,14 +488,15 @@ def create_app(summary_model=None) -> FastAPI:
                     or doc["revision"] != description.revision
                 ):
                     raise TransferError(409, "STALE_REVISION")
-                finish_summary(db, key, expires, result)
+                finish_explanation(db, key, expires, result)
 
         try:
             cached, pending = await run_in_threadpool(prepare)
             if cached is not None:
                 return JSONResponse(cached)
             key, expires, anchor, ids, texts, legacy = pending
-            with fail_after(20):
+            detail = description.kind == "detail"
+            with fail_after(45 if detail else 20):
                 if legacy is not None:
                     parsed = await run_in_threadpool(
                         parse, *legacy, os.environ.get("PARSER_TESSERACT"), 4
@@ -505,7 +509,16 @@ def create_app(summary_model=None) -> FastAPI:
                     if set(texts) != set(ids):
                         raise TransferError(503, "PARSER_UNAVAILABLE")
                 payload_texts = {key: texts[key] for key in ids}
-                bullets = validate_bullets(await model(payload_texts), payload_texts)
+                if detail:
+                    sections = validate_sections(
+                        await detailed(payload_texts), payload_texts
+                    )
+                    bullets = []
+                else:
+                    sections = []
+                    bullets = validate_bullets(
+                        await summary(payload_texts), payload_texts
+                    )
                 references = [
                     {
                         "concept": "",
@@ -517,7 +530,9 @@ def create_app(summary_model=None) -> FastAPI:
                         "kind": "source",
                     }
                     for id in dict.fromkeys(
-                        span for bullet in bullets for span in bullet["evidenceSpanIds"]
+                        span
+                        for item in (sections if detail else bullets)
+                        for span in item["evidenceSpanIds"]
                     )
                 ]
                 result = {
@@ -526,7 +541,7 @@ def create_app(summary_model=None) -> FastAPI:
                     "kind": description.kind,
                     "location": {"anchorId": anchor["id"], "spanIds": ids},
                     "bullets": bullets,
-                    "answerSections": [],
+                    "answerSections": sections,
                     "references": references,
                     "warnings": [],
                 }

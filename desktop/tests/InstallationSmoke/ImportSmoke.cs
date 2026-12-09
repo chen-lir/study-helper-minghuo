@@ -44,6 +44,13 @@ internal static class ImportSmoke
         if (!points.SequenceEqual(["Synthetic summary"]))
             throw new InvalidOperationException("The reading summary was not validated.");
 
+        var detail = await importer.GetReadingDetailAsync(location, Guid.NewGuid());
+        if (detail.Sections.Single().Label != "sourceExplanation" || detail.Reference?.AnchorId != "paragraph-1")
+            throw new InvalidOperationException("The reading detail was not bound to its origin.");
+        handler.WrongDetailAnchor = true;
+        await MustReject(() => importer.GetReadingDetailAsync(location, Guid.NewGuid()));
+        handler.WrongDetailAnchor = false;
+
         handler.CorruptDigest = true;
         await MustReject(() => importer.GetIndexAsync(docId, 1));
         handler.CorruptDigest = false;
@@ -79,6 +86,7 @@ internal static class ImportSmoke
         public bool CorruptDigest { get; set; }
         public bool CorruptPostings { get; set; }
         public bool WrongParagraph { get; set; }
+        public bool WrongDetailAnchor { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
@@ -136,7 +144,18 @@ internal static class ImportSmoke
                 if (body.EnumerateObject().Count() != 4 ||
                     body.GetProperty("location").EnumerateObject().Count() != 1 ||
                     body.GetProperty("location").GetProperty("anchorId").GetString() != "paragraph-1")
-                    throw new InvalidOperationException("The summary transmitted non-location data.");
+                    throw new InvalidOperationException("The explanation transmitted non-location data.");
+                if (body.GetProperty("kind").GetString() == "detail")
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(new
+                        {
+                            requestId = body.GetProperty("requestId").GetGuid(),
+                            kind = "detail", revision = 1, location = new { anchorId = "paragraph-1" },
+                            answerSections = new[] { new { label = "sourceExplanation", text = "Synthetic detail" } },
+                            references = new[] { new { anchorId = WrongDetailAnchor ? "paragraph-2" : "paragraph-1", label = "第 1 段" } }
+                        }))
+                    };
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(JsonSerializer.Serialize(new

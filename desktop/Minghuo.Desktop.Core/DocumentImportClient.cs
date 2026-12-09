@@ -35,6 +35,10 @@ public sealed record DocumentStatus(
     Guid Id, string DisplayName, string Format, string State, string Stage, int Revision, DateTimeOffset UpdatedAt,
     string? ErrorCode = null, bool Retryable = false);
 
+public sealed record ExplanationSection(string Label, string Text);
+public sealed record ExplanationReference(string AnchorId, string Label);
+public sealed record ReadingDetail(IReadOnlyList<ExplanationSection> Sections, ExplanationReference? Reference);
+
 public abstract record SourcePreview;
 public sealed record PdfPagePreview(byte[] Png) : SourcePreview;
 public sealed record ParagraphPreview(int ParagraphOrdinal, string[] SectionPath, string Text, bool Truncated)
@@ -189,25 +193,10 @@ public sealed class DocumentImportClient : IDisposable
     public async Task<IReadOnlyList<string>> GetReadingSummaryAsync(
         ReadingLocation location, Guid requestId, CancellationToken cancellationToken = default)
     {
-        using var request = identity.CreateRequest(service, HttpMethod.Post,
-            DocumentPath(location.DocumentId) + "/explanations");
-        request.Content = JsonContent.Create(new
-        {
-            requestId, location.Revision, kind = "summary", location = new { location.AnchorId }
-        }, options: JsonOptions);
-        using var deadline = Deadline(cancellationToken, TimeSpan.FromSeconds(20));
-        using var reply = await SendAsync(request, deadline.Token);
-        await using var wire = await reply.Content.ReadAsStreamAsync(deadline.Token);
-        using var data = await ReadBoundedAsync(wire, 64 * 1024, deadline.Token);
-        using var json = await JsonDocument.ParseAsync(data, cancellationToken: deadline.Token);
+        using var json = await ReadExplanationAsync(location, requestId, "summary", cancellationToken);
         try
         {
             var value = json.RootElement;
-            if (value.GetProperty("requestId").GetGuid() != requestId ||
-                value.GetProperty("revision").GetInt32() != location.Revision ||
-                value.GetProperty("kind").GetString() != "summary" ||
-                value.GetProperty("location").GetProperty("anchorId").GetString() != location.AnchorId)
-                throw new InvalidDataException("The summary belongs to a different request or location.");
             var items = value.GetProperty("bullets").EnumerateArray()
                 .Select(item => item.GetProperty("text").GetString()).ToArray();
             if (items.Length is < 1 or > 3 || items.Any(item => string.IsNullOrWhiteSpace(item) || item.Length > 360))
@@ -217,6 +206,69 @@ public sealed class DocumentImportClient : IDisposable
         catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or FormatException)
         {
             throw new InvalidDataException("Invalid reading summary response.", error);
+        }
+    }
+
+    public async Task<ReadingDetail> GetReadingDetailAsync(
+        ReadingLocation location, Guid requestId, CancellationToken cancellationToken = default)
+    {
+        using var json = await ReadExplanationAsync(location, requestId, "detail", cancellationToken);
+        try
+        {
+            var value = json.RootElement;
+            var sections = value.GetProperty("answerSections").EnumerateArray()
+                .Select(item => new ExplanationSection(item.GetProperty("label").GetString() ?? "",
+                    item.GetProperty("text").GetString() ?? "")).ToArray();
+            if (sections.Length is < 1 or > 6 ||
+                sections.Any(item => item.Label is not ("sourceExplanation" or "supplement" or "uncertainty") ||
+                    string.IsNullOrWhiteSpace(item.Text) || item.Text.Length > 1800))
+                throw new InvalidDataException("Invalid reading explanation sections.");
+            ExplanationReference? reference = null;
+            foreach (var item in value.GetProperty("references").EnumerateArray())
+            {
+                var anchor = item.GetProperty("anchorId").GetString();
+                var label = item.GetProperty("label").GetString();
+                if (anchor != location.AnchorId || string.IsNullOrWhiteSpace(label) || label.Length > 160)
+                    throw new InvalidDataException("The explanation reference has an unexpected anchor.");
+                reference ??= new ExplanationReference(anchor!, label);
+            }
+            return new ReadingDetail(sections, reference);
+        }
+        catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            throw new InvalidDataException("Invalid reading explanation response.", error);
+        }
+    }
+
+    private async Task<JsonDocument> ReadExplanationAsync(ReadingLocation location, Guid requestId, string kind,
+        CancellationToken cancellationToken)
+    {
+        using var request = identity.CreateRequest(service, HttpMethod.Post,
+            DocumentPath(location.DocumentId) + "/explanations");
+        request.Content = JsonContent.Create(new
+        {
+            requestId, location.Revision, kind, location = new { location.AnchorId }
+        }, options: JsonOptions);
+        var timeout = TimeSpan.FromSeconds(kind == "detail" ? 45 : 20);
+        using var deadline = Deadline(cancellationToken, timeout);
+        using var reply = await SendAsync(request, deadline.Token, timeout);
+        await using var wire = await reply.Content.ReadAsStreamAsync(deadline.Token);
+        using var data = await ReadBoundedAsync(wire, 64 * 1024, deadline.Token);
+        var json = await JsonDocument.ParseAsync(data, cancellationToken: deadline.Token);
+        try
+        {
+            var value = json.RootElement;
+            if (value.GetProperty("requestId").GetGuid() != requestId ||
+                value.GetProperty("revision").GetInt32() != location.Revision ||
+                value.GetProperty("kind").GetString() != kind ||
+                value.GetProperty("location").GetProperty("anchorId").GetString() != location.AnchorId)
+                throw new InvalidDataException("The explanation belongs to a different request or location.");
+            return json;
+        }
+        catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or FormatException or InvalidDataException)
+        {
+            json.Dispose();
+            throw new InvalidDataException("Invalid reading explanation response.", error);
         }
     }
 

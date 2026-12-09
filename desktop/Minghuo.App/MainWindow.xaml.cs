@@ -205,7 +205,7 @@ public partial class MainWindow : Window
             var locator = await Task.Run(() => new ReadingLocator(selected, competing), token);
             token.ThrowIfCancellationRequested();
             var pipeline = new WindowReadingPipeline(locator, new TesseractWindowOcr(executable, tessdata));
-            learning = new LearningWindow(document, pipeline, client!) { Owner = this };
+            learning = new LearningWindow(document, pipeline, client!, selected) { Owner = this };
             learning.Closed += (_, _) =>
             {
                 learning = null;

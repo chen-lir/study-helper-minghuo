@@ -23,11 +23,11 @@ class Location(BaseModel):
     spanIds: list[SpanId] = Field(default_factory=list, max_length=6)
 
 
-class SummaryRequest(BaseModel):
+class ExplanationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     requestId: UUID
     revision: int = Field(ge=1, le=999_999_999, strict=True)
-    kind: Literal["summary"]
+    kind: Literal["summary", "detail"]
     location: Location
 
 
@@ -67,7 +67,7 @@ def load_anchor(db, install_id, doc_id, request):
     return anchor, wanted or available[:6]
 
 
-def reserve_summary(db, install_id, doc_id, request):
+def reserve_explanation(db, install_id, doc_id, request):
     anchor, ids = load_anchor(db, install_id, doc_id, request)
     now = db.scalar(select(func.clock_timestamp()))
     document = scope(receipts, install_id, doc_id)
@@ -104,7 +104,7 @@ def reserve_summary(db, install_id, doc_id, request):
         legacy = (doc["format"], assemble_source(db, doc))
     elif set(texts) != set(ids):
         raise TransferError(503, "PARSER_UNAVAILABLE")
-    expires = now + timedelta(seconds=35)
+    expires = now + timedelta(seconds=60 if request.kind == "detail" else 35)
     db.execute(
         receipts.insert().values(
             install_id=install_id,
@@ -117,7 +117,7 @@ def reserve_summary(db, install_id, doc_id, request):
     return None, (key, expires, anchor, ids, texts, legacy)
 
 
-def finish_summary(db, key, expires, result):
+def finish_explanation(db, key, expires, result):
     condition = (
         key
         & (receipts.c.expires_at == expires)

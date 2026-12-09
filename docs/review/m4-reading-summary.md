@@ -14,4 +14,12 @@ python -m pytest backend/tests -q
 dotnet run --project desktop/tests/InstallationSmoke -c Release -- artifacts/desktop-check
 ~~~
 
-测试包含真实 PostgreSQL 权限、修订校验、重放、索引证据、旧索引兼容和伪造证据拒绝。Ollama HTTP 协议使用本机模拟服务验证，模型质量验收需要实际部署模型。详细讲解、主动问答和知识图谱仍待实现。
+测试包含真实 PostgreSQL 权限、修订校验、重放、索引证据、旧索引兼容和伪造证据拒绝。Ollama HTTP 协议使用本机模拟服务验证，模型质量验收需要实际部署模型。主动问答和知识图谱仍待实现。
+
+## 详细讲解与原文出处
+
+在位置已确认时点击「详细讲解」。请求绑定发起时的文档、修订和锚点。阅读位置变化时，旧讲解和出处按钮会撤销。结果分为「原文讲解」「补充解释」和「待确认」。原文讲解须引用当前位置的片段，补充解释和待确认内容无原文出处。
+
+点击「查看出处」可直接打开已验证的 PDF 物理页或 DOCX 段落。窗口只展示纯文本解释，进入出处预览时不向外部阅读器发送操作。
+
+详细讲解复用 `POST /v1/documents/{docId}/explanations`，请求的 `kind` 为 `detail`，主动调用上限为 45 秒。回执绑定请求 ID 和请求类型。测试覆盖类型混用、补充说明伪造引用、其他锚点引用拒绝与模型 HTTP 结构。
