@@ -8,6 +8,8 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
 using Minghuo.Desktop.Core;
 using Minghuo.Windows;
 
@@ -40,7 +42,9 @@ public partial class LearningWindow : Window
     private bool compact;
     private bool dockRight = true;
     private double offsetRatio = 0.15;
-    private Rect expandedBounds;
+    private string? badgeMonitor;
+    private bool dragging;
+    private double expandedWidth;
 
     internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client, VerifiedDocumentIndex index, LocalDocumentStore library)
     {
@@ -54,13 +58,15 @@ public partial class LearningWindow : Window
         var desktop = SystemParameters.WorkArea;
         MaxHeight = desktop.Height;
         if (library.ReadBadgePosition() is { } saved)
-            (dockRight, offsetRatio) = saved;
+            (dockRight, offsetRatio, badgeMonitor) = saved;
         Left = Math.Max(desktop.Left, desktop.Right - Width - 16);
         Top = desktop.Top + 28;
         WindowChoices.ItemsSource = WindowTarget.List();
         Status.Text = "选择阅读窗口。画面和识别文字仅在本机处理。确认位置后，服务根据已上传原文生成要点。";
         RefreshConversation();
         Closing += OnClosing;
+        SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(DisplayChanged);
+        DpiChanged += (_, _) => Dispatcher.InvokeAsync(FitWindow);
         SystemParameters.StaticPropertyChanged += WorkAreaChanged;
         SizeChanged += (_, _) => FitWindow();
         Closed += (_, _) =>
@@ -81,25 +87,35 @@ public partial class LearningWindow : Window
             Dispatcher.InvokeAsync(FitWindow);
     }
 
+    private nint DisplayChanged(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        const int displayChange = 0x007E;
+        if (message == displayChange)
+            Dispatcher.InvokeAsync(FitWindow);
+        return 0;
+    }
+
     private void FitWindow()
     {
-        if (closed || !IsLoaded)
+        if (closed || !IsLoaded || dragging)
             return;
-        var area = SystemParameters.WorkArea;
-        MaxHeight = area.Height;
-        var bottom = Math.Max(area.Top, area.Bottom - ActualHeight);
-        if (compact)
-        {
-            Left = dockRight ? Math.Max(area.Left, area.Right - ActualWidth) : area.Left;
-            Top = area.Top + offsetRatio * (bottom - area.Top);
-        }
-        else if (Left >= area.Left && Left < area.Right && Top >= area.Top && Top <= area.Bottom && Top > bottom)
-            Top = bottom;
+        var handle = new WindowInteropHelper(this).Handle;
+        var display = compact ? MonitorPlacement.Find(badgeMonitor) : MonitorPlacement.Current(handle);
+        if (display is null || MonitorPlacement.Bounds(handle) is not Rect bounds)
+            return;
+        var area = display.WorkArea;
+        MaxHeight = area.Height / VisualTreeHelper.GetDpi(this).DpiScaleY;
+        var point = compact
+            ? MonitorPlacement.Dock(area, bounds.Size, dockRight, offsetRatio)
+            : new Point(Math.Clamp(bounds.Left, area.Left, Math.Max(area.Left, area.Right - bounds.Width)),
+                Math.Clamp(bounds.Top, area.Top, Math.Max(area.Top, area.Bottom - bounds.Height)));
+        if (point != bounds.TopLeft)
+            MonitorPlacement.Move(handle, point);
     }
 
     private void CollapseClick(object sender, RoutedEventArgs e)
     {
-        expandedBounds = new Rect(Left, Top, Width, ActualHeight);
+        expandedWidth = Width;
         compact = true;
         ReadingPanel.Visibility = Visibility.Collapsed;
         WindowStyle = WindowStyle.None;
@@ -114,10 +130,7 @@ public partial class LearningWindow : Window
         compact = false;
         Badge.Visibility = Visibility.Collapsed;
         WindowStyle = WindowStyle.SingleBorderWindow;
-        Width = expandedBounds.Width;
-        var area = SystemParameters.WorkArea;
-        Left = Math.Clamp(expandedBounds.Left, area.Left, Math.Max(area.Left, area.Right - Width));
-        Top = Math.Clamp(expandedBounds.Top, area.Top, Math.Max(area.Top, area.Bottom - expandedBounds.Height));
+        Width = expandedWidth;
         ReadingPanel.Visibility = Visibility.Visible;
         UpdateLayout();
         FitWindow();
@@ -127,16 +140,23 @@ public partial class LearningWindow : Window
     {
         if (e.LeftButton != MouseButtonState.Pressed)
             return;
-        DragMove();
+        dragging = true;
+        try { DragMove(); }
+        finally { dragging = false; }
         if (closed || !compact)
             return;
-        var area = SystemParameters.WorkArea;
-        dockRight = Left + ActualWidth / 2 >= area.Left + area.Width / 2;
-        offsetRatio = Math.Clamp((Top - area.Top) / Math.Max(1, area.Height - ActualHeight), 0, 1);
+        var handle = new WindowInteropHelper(this).Handle;
+        var display = MonitorPlacement.Current(handle);
+        if (display is null || MonitorPlacement.Bounds(handle) is not Rect bounds)
+            return;
+        badgeMonitor = display.Name;
+        var area = display.WorkArea;
+        dockRight = bounds.Left + bounds.Width / 2 >= area.Left + area.Width / 2;
+        offsetRatio = Math.Clamp((bounds.Top - area.Top) / Math.Max(1, area.Height - bounds.Height), 0, 1);
         FitWindow();
         try
         {
-            library.SaveBadgePosition(dockRight, offsetRatio);
+            library.SaveBadgePosition(dockRight, offsetRatio, badgeMonitor);
         }
         catch (SqliteException)
         {

@@ -10,9 +10,16 @@ internal static class QuestionRetrySmoke
     public static async Task RunAsync(string directory, ImportSource source)
     {
         var store = new LocalDocumentStore(Path.Combine(directory, "question-retry.sqlite3"));
-        store.SaveBadgePosition(false, 0.5);
+        var primary = new MonitorPlacement.Display("primary", new Rect(0, 0, 1920, 1040), true);
+        var secondary = new MonitorPlacement.Display("secondary", new Rect(-2560, -300, 2560, 1400), false);
+        if (MonitorPlacement.Resolve([primary, secondary], "secondary") != secondary ||
+            MonitorPlacement.Resolve([primary], "secondary") != primary ||
+            MonitorPlacement.Dock(secondary.WorkArea, new Size(204, 60), true, 0.5) != new Point(-204, 370) ||
+            MonitorPlacement.Dock(secondary.WorkArea, new Size(204, 60), false, 1) != new Point(-2560, 1040))
+            throw new InvalidOperationException("Badge placement failed on a secondary or disconnected monitor.");
+        store.SaveBadgePosition(false, 0.5, "disconnected");
         store = new LocalDocumentStore(Path.Combine(directory, "question-retry.sqlite3"));
-        if (store.ReadBadgePosition() != (false, 0.5))
+        if (store.ReadBadgePosition() != (false, 0.5, "disconnected"))
             throw new InvalidOperationException("Badge position did not survive reopening.");
         var doc = store.Add(source, "v1") with { State = "ready", Revision = 1 };
         var index = LocatorSmoke.MakeIndex("page", [["first example"], ["second example"]], doc.Id);
