@@ -117,8 +117,15 @@ public sealed class LocalDocumentStore
                     PRAGMA user_version = 6;
                     """;
                 migration.ExecuteNonQuery();
-                break;
+                goto case 6;
             case 6:
+                migration.CommandText = """
+                    ALTER TABLE badge_position ADD COLUMN monitor TEXT;
+                    PRAGMA user_version = 7;
+                    """;
+                migration.ExecuteNonQuery();
+                break;
+            case 7:
                 break;
             default:
                 throw new InvalidDataException("Unsupported local document database version.");
@@ -126,20 +133,21 @@ public sealed class LocalDocumentStore
         transaction.Commit();
     }
 
-    public (bool Right, double Ratio)? ReadBadgePosition()
+    public (bool Right, double Ratio, string? Monitor)? ReadBadgePosition()
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        command.CommandText = "SELECT dock_right, offset_ratio FROM badge_position WHERE id = 1;";
+        command.CommandText = "SELECT dock_right, offset_ratio, monitor FROM badge_position WHERE id = 1;";
         using var row = command.ExecuteReader();
-        return row.Read() ? (row.GetBoolean(0), row.GetDouble(1)) : null;
+        return row.Read() ? (row.GetBoolean(0), row.GetDouble(1), row.IsDBNull(2) ? null : row.GetString(2)) : null;
     }
 
-    public void SaveBadgePosition(bool right, double ratio)
+    public void SaveBadgePosition(bool right, double ratio, string? monitor = null)
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        command.CommandText = "INSERT OR REPLACE INTO badge_position VALUES (1, $right, $ratio);";
+        command.CommandText = "INSERT OR REPLACE INTO badge_position VALUES (1, $right, $ratio, $monitor);";
+        command.Parameters.AddWithValue("$monitor", (object?)monitor ?? DBNull.Value);
         command.Parameters.AddWithValue("$right", right);
         command.Parameters.AddWithValue("$ratio", ratio);
         command.ExecuteNonQuery();

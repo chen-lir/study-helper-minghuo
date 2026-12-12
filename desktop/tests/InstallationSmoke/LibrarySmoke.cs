@@ -116,10 +116,21 @@ internal static class LibrarySmoke
         {
             db.Open();
             using var migration = db.CreateCommand();
-            migration.CommandText = "DROP TABLE document_removals; PRAGMA user_version = 4;";
+            migration.CommandText = "DROP TABLE badge_position; DROP TABLE document_removals; PRAGMA user_version = 4;";
             migration.ExecuteNonQuery();
         }
         var migrated = new LocalDocumentStore(database);
+        migrated.SaveBadgePosition(true, 0.25);
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            db.Open();
+            using var migration = db.CreateCommand();
+            migration.CommandText = "ALTER TABLE badge_position DROP COLUMN monitor; PRAGMA user_version = 6;";
+            migration.ExecuteNonQuery();
+        }
+        migrated = new LocalDocumentStore(database);
+        if (migrated.ReadBadgePosition() != (true, 0.25, (string?)null))
+            throw new InvalidOperationException("The version 6 badge position was lost during migration.");
         migrated.ClearChat(added.Id);
         var lateEpoch = migrated.GetChatEpoch(added.Id);
         migrated.SaveChatTurn(added.Id, lateEpoch, turn);
