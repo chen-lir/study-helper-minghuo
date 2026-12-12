@@ -44,6 +44,21 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release -- artifacts/des
 
 Worker 定期接手待删除记录。解析、预览和讲解退出后，Worker 在同一数据库事务清理原件分块、索引、解析任务、来源证据和回执。完成后，状态接口返回 `deleted` 和回执标识，重复删除返回 `200`。资料内容请求在七天回执期内返回 `410`。回执仅含标识和时间。
 
-上线前运行 Alembic 迁移 `0007_document_deletion`，并更新 API 和 Worker。桌面移除流程及本机清理见[桌面资料窗口验证](m2-desktop-library.md)。Windows 10 与 Windows 11 实机上的共享中移除及删除时延仍待验收。
+上线前运行 Alembic 迁移 `0007_document_deletion`，并更新 API 和 Worker。桌面移除流程及本机清理见[桌面资料窗口验证](m2-desktop-library.md)。
+
+### 删除并发和时延验证
+
+在配置了独立 PostgreSQL 测试库的环境中，从仓库根目录运行以下命令。
+
+~~~powershell
+$env:MINGHUO_DELETE_TIMING = '1'
+python -m pytest backend/tests/test_installation_registry.py -q -s -k 'deletion_latency or cleanup_advances'
+~~~
+
+清理任务每页处理 20 份资料。回归测试让第一页的 20 份资料都持有读取锁，验证第 21 份仍可在当轮完成删除。
+
+时延测试使用 24 份合成 DOCX，按实际后台清理周期运行。从发起每次删除计时至状态查询首次返回已删除，按从小到大第 23 个值计算 P95。测试在解析和预览完成后暂停结果发布，阻塞模拟模型响应，并模拟删除响应丢失后由新客户端重试。验证所有资料内容行归零、回执数量正确，超时或缺失样本会导致测试失败。
+
+本机 PostgreSQL 16 与 FastAPI 测试客户端实测 24 份全部完成，P95 为 14.921 秒，最长 14.922 秒。真实网络中断、真实模型负载及 Windows 10 和 Windows 11 上共享中移除仍待实机验收。
 
 合成测试覆盖迟到回答拒绝写回、重放清空、跨实例隔离、本机离线队列重开和云端确认后的收敛。

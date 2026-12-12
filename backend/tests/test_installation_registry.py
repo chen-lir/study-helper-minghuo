@@ -7,7 +7,8 @@ import secrets
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -19,9 +20,10 @@ from sqlalchemy import create_engine, func, make_url, select, text
 from starlette.requests import ClientDisconnect
 from test_parser import docx_bytes, pdf_bytes
 
+from minghuo.api import app as api
 from minghuo.api.app import create_app, database_url, load_pepper
 from minghuo.api.deletion import purge_deletions
-from minghuo.api.deletion_storage import deleted_documents
+from minghuo.api.deletion_storage import deleted_documents, try_document_lock
 from minghuo.api.documents import documents
 from minghuo.api.explanation_storage import (
     evidence,
@@ -30,6 +32,8 @@ from minghuo.api.explanation_storage import (
 )
 from minghuo.api.pipeline_storage import jobs, packages, retry_receipts, source_parts
 from minghuo.api.registry import Registry, installations
+from minghuo.worker import analysis
+from minghuo.worker.__main__ import clean_in_background
 from minghuo.worker.analysis import AnalysisError, claim, finish, run_one
 
 
@@ -191,6 +195,161 @@ def test_document_deletion_waits_for_readers_and_is_scoped(registry_db):
                 assert db.scalar(select(func.count()).select_from(table)) == 0
             row = db.execute(select(deleted_documents)).mappings().one()
             assert (row["expires_at"] - row["completed_at"]).days >= 7
+
+
+def reserve_batch(client, auth, count):
+    source = docx_bytes("<w:p><w:r><w:t>Synthetic deletion sample</w:t></w:r></w:p>")
+    metadata = {
+        "displayName": "sample.docx",
+        "format": "docx",
+        "sizeBytes": len(source),
+        "sha256": sha256(source).hexdigest(),
+        "consentVersion": "v1",
+    }
+    installation = auth["X-Installation-Id"]
+    assert (
+        client.put(f"/v1/installations/{installation}", headers=auth).status_code == 201
+    )
+    paths = [f"/v1/documents/{uuid4()}" for _ in range(count)]
+    for path in paths:
+        assert client.put(path, headers=auth, json=metadata).status_code == 201
+    return paths, source
+
+
+def test_cleanup_advances_past_a_full_page_of_busy_readers(registry_db):
+    owner = uuid4()
+    auth = headers(owner, secrets.token_hex(32))
+    with TestClient(create_app()) as client:
+        paths, _ = reserve_batch(client, auth, 21)
+        with registry_db.begin() as reader:
+            for path in paths[:-1]:
+                assert try_document_lock(
+                    reader, owner, api.parse_id(path.rsplit("/", 1)[1]), shared=True
+                )
+            for path in paths:
+                assert client.delete(path, headers=auth).status_code == 202
+            purge_deletions(registry_db)
+            assert client.get(paths[-1], headers=auth).status_code == 410
+            assert reader.scalar(select(func.count()).select_from(documents)) == 20
+        purge_deletions(registry_db)
+        with registry_db.connect() as db:
+            assert db.scalar(select(func.count()).select_from(deleted_documents)) == 21
+
+
+@pytest.mark.skipif(
+    os.getenv("MINGHUO_DELETE_TIMING") != "1", reason="opt-in deletion timing run"
+)
+def test_deletion_latency_under_load(registry_db, monkeypatch):
+    auth = headers(uuid4(), secrets.token_hex(32))
+    release, stopping = Event(), Event()
+    parsing, previewing, generating = Event(), Event(), Event()
+
+    def hold_result(operation, entered):
+        def wrapped(*args, **kwargs):
+            result = operation(*args, **kwargs)
+            entered.set()
+            assert release.wait(30)
+            return result
+
+        return wrapped
+
+    async def model(texts):
+        generating.set()
+        assert await asyncio.to_thread(release.wait, 30)
+        return [{"text": "Synthetic summary", "evidenceSpanIds": [next(iter(texts))]}]
+
+    with (
+        TestClient(create_app(summary_model=model)) as client,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        paths, source = reserve_batch(client, auth, 24)
+        upload = {**auth, "X-Content-SHA256": sha256(source).hexdigest()}
+        for path in paths:
+            assert (
+                client.put(path + "/source", headers=upload, content=source).status_code
+                == 202
+            )
+            if path != paths[-1]:
+                assert run_one(registry_db)
+
+        monkeypatch.setattr(analysis, "parse", hold_result(analysis.parse, parsing))
+        monkeypatch.setattr(
+            api, "render_preview", hold_result(api.render_preview, previewing)
+        )
+        worker = pool.submit(run_one, registry_db)
+        preview = pool.submit(
+            client.get,
+            paths[0] + "/anchors/paragraph-1/preview?revision=1",
+            headers=auth,
+        )
+        summary = pool.submit(
+            client.post,
+            paths[1] + "/explanations",
+            headers=auth,
+            json={
+                "requestId": str(uuid4()),
+                "kind": "summary",
+                "revision": 1,
+                "location": {"anchorId": "paragraph-1"},
+            },
+        )
+        cleaner = Thread(target=clean_in_background, args=(registry_db, stopping))
+        cleaner.start()
+        try:
+            assert all(event.wait(10) for event in (parsing, previewing, generating))
+            started = {}
+            operations = {}
+            for path in paths:
+                started[path] = monotonic()
+                accepted = client.delete(path, headers=auth)
+                assert accepted.status_code == 202
+                operations[path] = accepted.json()["operationId"]
+            # Simulate losing the DELETE response and retrying over a new client.
+            with TestClient(create_app()) as reconnect:
+                replay = reconnect.delete(paths[2], headers=auth)
+                assert replay.json()["operationId"] == operations[paths[2]]
+            release.set()
+            assert worker.result(timeout=5)
+            assert preview.result(timeout=5).status_code == 409
+            assert summary.result(timeout=5).status_code == 409
+            pending = set(paths)
+            durations = []
+            while pending:
+                assert monotonic() - min(started.values()) < 90, "Deletion timed out"
+                for path in list(pending):
+                    reply = client.get(path + "/deletion", headers=auth)
+                    assert reply.status_code == 200
+                    status = reply.json()
+                    assert status["operationId"] == operations[path]
+                    if status["state"] == "deleted":
+                        durations.append(monotonic() - started[path])
+                        pending.remove(path)
+                if pending:
+                    sleep(0.5)
+        finally:
+            release.set()
+            stopping.set()
+            cleaner.join(timeout=5)
+        assert not cleaner.is_alive()
+        with registry_db.connect() as db:
+            for table in (
+                documents,
+                jobs,
+                source_parts,
+                packages,
+                evidence,
+                explanation_receipts,
+                retry_receipts,
+                revoked_epochs,
+            ):
+                assert db.scalar(select(func.count()).select_from(table)) == 0
+            assert db.scalar(
+                select(func.count()).select_from(deleted_documents)
+            ) == len(paths)
+        assert len(durations) == len(paths)
+        p95 = sorted(durations)[-2]  # nearest rank for 24 observations
+        print(f"Deletion samples={len(paths)} p95={p95:.3f}s max={max(durations):.3f}s")
+        assert p95 <= 60
 
 
 def test_registration_replay_scope_and_revocation(registry_db):
