@@ -38,6 +38,8 @@
                    AutomationProperties.LiveSetting="Polite" />
         <TextBlock x:Name="Summary" TextWrapping="Wrap" Margin="0,0,0,12"
                    Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+        <Button x:Name="RetrySummaryButton" Content="重试阅读要点" Click="RetrySummaryClick"
+                HorizontalAlignment="Left" Visibility="Collapsed" Padding="10,5" Margin="0,0,0,12" />
         <ScrollViewer x:Name="DetailPanel" MaxHeight="210" Visibility="Collapsed" Margin="0,0,0,10">
             <TextBlock x:Name="DetailText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
         </ScrollViewer>
