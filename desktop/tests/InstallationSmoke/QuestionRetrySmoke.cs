@@ -10,6 +10,10 @@ internal static class QuestionRetrySmoke
     public static async Task RunAsync(string directory, ImportSource source)
     {
         var store = new LocalDocumentStore(Path.Combine(directory, "question-retry.sqlite3"));
+        store.SaveBadgePosition(false, 0.5);
+        store = new LocalDocumentStore(Path.Combine(directory, "question-retry.sqlite3"));
+        if (store.ReadBadgePosition() != (false, 0.5))
+            throw new InvalidOperationException("Badge position did not survive reopening.");
         var doc = store.Add(source, "v1") with { State = "ready", Revision = 1 };
         var index = LocatorSmoke.MakeIndex("page", [["first example"], ["second example"]], doc.Id);
         var pipeline = new WindowReadingPipeline(new ReadingLocator(index), new UnusedOcr());
@@ -29,8 +33,17 @@ internal static class QuestionRetrySmoke
             if (window.RetryPanel.Visibility != Visibility.Visible || !window.RetryQuestionButton.IsEnabled)
                 throw new InvalidOperationException("Failed question has no retry action.");
 
-            window.UpdateSummary(new ReadingLocation(doc.Id, 1, "page-2", 1));
             window.Question.Text = "New draft";
+            window.CollapseButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            window.UpdateSummary(new ReadingLocation(doc.Id, 1, "page-2", 1));
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            if (!window.Badge.IsVisible || window.ReadingPanel.IsVisible ||
+                Math.Abs(window.Left - SystemParameters.WorkArea.Left) > 2 ||
+                window.ActualHeight > 90 || window.ExpandButton.Content.ToString() != "明惑 · 空闲")
+                throw new InvalidOperationException("A location update changed the docked badge.");
+            window.ExpandButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            if (!window.ReadingPanel.IsVisible || window.Question.Text != "New draft" || !window.RetryQuestionButton.IsEnabled)
+                throw new InvalidOperationException("Expanding lost the question draft or retry action.");
             window.RetryQuestionButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             while (store.ReadRecentChat(doc.Id, 1).Count == 0)

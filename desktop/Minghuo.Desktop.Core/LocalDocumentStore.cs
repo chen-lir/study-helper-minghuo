@@ -106,13 +106,43 @@ public sealed class LocalDocumentStore
                     PRAGMA user_version = 5;
                     """;
                 migration.ExecuteNonQuery();
-                break;
+                goto case 5;
             case 5:
+                migration.CommandText = """
+                    CREATE TABLE IF NOT EXISTS badge_position (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        dock_right INTEGER NOT NULL,
+                        offset_ratio REAL NOT NULL CHECK (offset_ratio BETWEEN 0 AND 1)
+                    );
+                    PRAGMA user_version = 6;
+                    """;
+                migration.ExecuteNonQuery();
+                break;
+            case 6:
                 break;
             default:
                 throw new InvalidDataException("Unsupported local document database version.");
         }
         transaction.Commit();
+    }
+
+    public (bool Right, double Ratio)? ReadBadgePosition()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT dock_right, offset_ratio FROM badge_position WHERE id = 1;";
+        using var row = command.ExecuteReader();
+        return row.Read() ? (row.GetBoolean(0), row.GetDouble(1)) : null;
+    }
+
+    public void SaveBadgePosition(bool right, double ratio)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "INSERT OR REPLACE INTO badge_position VALUES (1, $right, $ratio);";
+        command.Parameters.AddWithValue("$right", right);
+        command.Parameters.AddWithValue("$ratio", ratio);
+        command.ExecuteNonQuery();
     }
 
     public LocalDocument Add(ImportSource source, string consentVersion)

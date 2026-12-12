@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Minghuo.Desktop.Core;
 using Minghuo.Windows;
 
@@ -36,6 +37,10 @@ public partial class LearningWindow : Window
     private TaskCompletionSource? stopCompletion;
     private bool allowClose;
     private bool closed;
+    private bool compact;
+    private bool dockRight = true;
+    private double offsetRatio = 0.15;
+    private Rect expandedBounds;
 
     internal LearningWindow(LocalDocument document, WindowReadingPipeline pipeline, DocumentImportClient client, VerifiedDocumentIndex index, LocalDocumentStore library)
     {
@@ -47,14 +52,20 @@ public partial class LearningWindow : Window
         InitializeComponent();
         DocumentLabel.Text = document.Source.DisplayName;
         var desktop = SystemParameters.WorkArea;
+        MaxHeight = desktop.Height;
+        if (library.ReadBadgePosition() is { } saved)
+            (dockRight, offsetRatio) = saved;
         Left = Math.Max(desktop.Left, desktop.Right - Width - 16);
         Top = desktop.Top + 28;
         WindowChoices.ItemsSource = WindowTarget.List();
         Status.Text = "选择阅读窗口。画面和识别文字仅在本机处理。确认位置后，服务根据已上传原文生成要点。";
         RefreshConversation();
         Closing += OnClosing;
+        SystemParameters.StaticPropertyChanged += WorkAreaChanged;
+        SizeChanged += (_, _) => FitWindow();
         Closed += (_, _) =>
         {
+            SystemParameters.StaticPropertyChanged -= WorkAreaChanged;
             closed = true;
             closingChat.Cancel();
             active?.Cancel();
@@ -62,6 +73,75 @@ public partial class LearningWindow : Window
             ClearSummary();
         };
         UpdateActions();
+    }
+
+    private void WorkAreaChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SystemParameters.WorkArea))
+            Dispatcher.InvokeAsync(FitWindow);
+    }
+
+    private void FitWindow()
+    {
+        if (closed || !IsLoaded)
+            return;
+        var area = SystemParameters.WorkArea;
+        MaxHeight = area.Height;
+        var bottom = Math.Max(area.Top, area.Bottom - ActualHeight);
+        if (compact)
+        {
+            Left = dockRight ? Math.Max(area.Left, area.Right - ActualWidth) : area.Left;
+            Top = area.Top + offsetRatio * (bottom - area.Top);
+        }
+        else if (Left >= area.Left && Left < area.Right && Top >= area.Top && Top <= area.Bottom && Top > bottom)
+            Top = bottom;
+    }
+
+    private void CollapseClick(object sender, RoutedEventArgs e)
+    {
+        expandedBounds = new Rect(Left, Top, Width, ActualHeight);
+        compact = true;
+        ReadingPanel.Visibility = Visibility.Collapsed;
+        WindowStyle = WindowStyle.None;
+        Width = 136;
+        Badge.Visibility = Visibility.Visible;
+        UpdateLayout();
+        FitWindow();
+    }
+
+    private void ExpandClick(object sender, RoutedEventArgs e)
+    {
+        compact = false;
+        Badge.Visibility = Visibility.Collapsed;
+        WindowStyle = WindowStyle.SingleBorderWindow;
+        Width = expandedBounds.Width;
+        var area = SystemParameters.WorkArea;
+        Left = Math.Clamp(expandedBounds.Left, area.Left, Math.Max(area.Left, area.Right - Width));
+        Top = Math.Clamp(expandedBounds.Top, area.Top, Math.Max(area.Top, area.Bottom - expandedBounds.Height));
+        ReadingPanel.Visibility = Visibility.Visible;
+        UpdateLayout();
+        FitWindow();
+    }
+
+    private void DragBadge(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed)
+            return;
+        DragMove();
+        if (closed || !compact)
+            return;
+        var area = SystemParameters.WorkArea;
+        dockRight = Left + ActualWidth / 2 >= area.Left + area.Width / 2;
+        offsetRatio = Math.Clamp((Top - area.Top) / Math.Max(1, area.Height - ActualHeight), 0, 1);
+        FitWindow();
+        try
+        {
+            library.SaveBadgePosition(dockRight, offsetRatio);
+        }
+        catch (SqliteException)
+        {
+            Badge.ToolTip = "本次停靠位置未能保存。";
+        }
     }
 
     private async void StartClick(object sender, RoutedEventArgs e)
@@ -482,6 +562,8 @@ public partial class LearningWindow : Window
     private void UpdateActions()
     {
         var runningNow = active is not null;
+        ExpandButton.Content = stopping ? "明惑 · 停止中" : runningNow ? "明惑 · 共享中" :
+            confirmed is null ? "明惑 · 空闲" : "明惑 · 已暂停";
         StartButton.IsEnabled = !runningNow && !stopping && (confirmed is not null || WindowChoices.SelectedItem is WindowTarget);
         StartButton.Content = confirmed is not null ? "恢复共享" : "确认共享";
         PauseButton.IsEnabled = runningNow && !stopping;
