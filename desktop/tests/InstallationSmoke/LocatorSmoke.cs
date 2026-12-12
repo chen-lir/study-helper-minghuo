@@ -69,9 +69,9 @@ internal static class LocatorSmoke
 
     private static OcrLine[] Lines(string[] lines) => lines.Select(line => new OcrLine(line, 0.5)).ToArray();
 
-    internal static VerifiedDocumentIndex MakeIndex(string kind, string[][] sources)
+    internal static VerifiedDocumentIndex MakeIndex(string kind, string[][] sources, Guid? documentId = null)
     {
-        var id = Guid.NewGuid();
+        var id = documentId ?? Guid.NewGuid();
         var anchors = sources.Select((_, i) => new { id = $"{kind}-{i + 1}", kind }).ToArray();
         var spans = sources.Select((lines, i) => new
         {

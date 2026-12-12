@@ -1,0 +1,99 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Windows;
+using Minghuo.App;
+using Minghuo.Desktop.Core;
+
+internal static class QuestionRetrySmoke
+{
+    public static async Task RunAsync(string directory, ImportSource source)
+    {
+        var store = new LocalDocumentStore(Path.Combine(directory, "question-retry.sqlite3"));
+        var doc = store.Add(source, "v1") with { State = "ready", Revision = 1 };
+        var index = LocatorSmoke.MakeIndex("page", [["first example"], ["second example"]], doc.Id);
+        var pipeline = new WindowReadingPipeline(new ReadingLocator(index), new UnusedOcr());
+        var identity = InstallationIdentity.LoadOrCreate(Path.Combine(directory, "retry.dpapi"));
+        using var handler = new QuestionService(doc.Id);
+        using var client = new DocumentImportClient(new Uri("https://example.invalid"), identity, handler);
+        var window = new LearningWindow(doc, pipeline, client, index, store)
+        {
+            ShowActivated = false, ShowInTaskbar = false, Opacity = 0
+        };
+        window.Show();
+        try
+        {
+            window.UpdateSummary(new ReadingLocation(doc.Id, 1, "page-1", 1));
+            window.Question.Text = "First question";
+            await window.SendQuestionAsync(retry: false);
+            if (window.RetryPanel.Visibility != Visibility.Visible || !window.RetryQuestionButton.IsEnabled)
+                throw new InvalidOperationException("Failed question has no retry action.");
+
+            window.UpdateSummary(new ReadingLocation(doc.Id, 1, "page-2", 1));
+            window.Question.Text = "New draft";
+            window.RetryQuestionButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            while (store.ReadRecentChat(doc.Id, 1).Count == 0)
+                await Task.Delay(10, timeout.Token);
+            var saved = store.ReadRecentChat(doc.Id, 3).Single();
+            if (saved.AnchorId != "page-1" || saved.Question != "First question" ||
+                window.Question.Text != "New draft" || window.RetryPanel.Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("Retry changed the original location or replaced the draft.");
+            await window.SendQuestionAsync(retry: true);
+            if (handler.Calls != 2)
+                throw new InvalidOperationException("A completed question was sent again.");
+
+            handler.FailNext = true;
+            await window.SendQuestionAsync(retry: false);
+            store.ClearChat(doc.Id);
+            await window.SendQuestionAsync(retry: true);
+            if (handler.Calls != 3 || store.ReadRecentChat(doc.Id, 1).Count != 0 ||
+                window.RetryPanel.Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("Retry reused a cleared conversation.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private sealed class UnusedOcr : IWindowOcr
+    {
+        public Task<IReadOnlyList<OcrLine>> ReadAsync(ReadOnlyMemory<byte> png, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Question retry must not start capture.");
+    }
+
+    private sealed class QuestionService(Guid documentId) : HttpMessageHandler
+    {
+        private string? original;
+        public int Calls { get; private set; }
+        public bool FailNext { get; set; } = true;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri?.AbsolutePath != $"/v1/documents/{documentId:D}/explanations")
+                throw new InvalidOperationException("Unexpected question target.");
+            var payload = await request.Content!.ReadAsStringAsync(token);
+            Calls++;
+            if (FailNext)
+            {
+                FailNext = false;
+                original = payload;
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+            if (original != payload)
+                throw new InvalidOperationException("Retry changed request identity, context or question.");
+            using var json = JsonDocument.Parse(payload);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new
+                {
+                    requestId = json.RootElement.GetProperty("requestId").GetGuid(),
+                    kind = "question", revision = 1, location = new { anchorId = "page-1" },
+                    answerSections = new[] { new { label = "sourceExplanation", text = "Synthetic answer" } },
+                    references = Array.Empty<object>()
+                })
+            };
+        }
+    }
+}
