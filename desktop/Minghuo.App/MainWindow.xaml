@@ -45,6 +45,12 @@
             </DataGrid.Columns>
         </DataGrid>
         <StackPanel Grid.Row="3" Margin="0,14,0,0">
+            <DockPanel x:Name="UploadPanel" Visibility="Collapsed" Margin="0,0,0,6">
+                <Button x:Name="CancelUploadButton" DockPanel.Dock="Right" Content="取消上传"
+                        Click="CancelUploadClick" Margin="14,0,0,0" />
+                <ProgressBar x:Name="UploadBar" Height="8" Foreground="#1356A0"
+                             AutomationProperties.Name="文件上传进度" />
+            </DockPanel>
             <TextBlock x:Name="Message" TextWrapping="Wrap" Foreground="#334A61"
                        AutomationProperties.LiveSetting="Polite" />
             <StackPanel x:Name="RemovalNotice" Orientation="Horizontal" Visibility="Collapsed">

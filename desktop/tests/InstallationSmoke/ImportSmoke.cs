@@ -9,7 +9,8 @@ internal static class ImportSmoke
     public static async Task RunAsync(InstallationIdentity identity, string directory)
     {
         var path = Path.Combine(directory, $"document-{Guid.NewGuid():N}.pdf");
-        byte[] content = "%PDF-1.7\nsynthetic desktop import fixture"u8.ToArray();
+        var content = new byte[150_123];
+        "%PDF-1.7\nsynthetic desktop import fixture"u8.CopyTo(content);
         await File.WriteAllBytesAsync(path, content);
         var inspected = await DocumentImportClient.InspectAsync(path);
         var docId = Guid.NewGuid();
@@ -19,12 +20,31 @@ internal static class ImportSmoke
         if (handler.Requests != 0 || inspected.SizeBytes != content.Length || inspected.Format != "pdf")
             throw new InvalidOperationException("Local inspection must not contact the service.");
 
-        var imported = await importer.ImportAsync(docId, inspected, "v1");
+        using var stop = new CancellationTokenSource();
+        var interrupted = new UploadProgress(stop);
+        try
+        {
+            await importer.ImportAsync(docId, inspected, "v1", stop.Token, interrupted);
+            throw new InvalidOperationException("An interrupted upload was accepted.");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            if (handler.Uploads != 0 || interrupted.Samples[^1] >= content.Length)
+                throw new InvalidOperationException("Cancellation reported an incomplete upload as sent.");
+        }
+
+        var progress = new UploadProgress();
+        var imported = await importer.ImportAsync(docId, inspected, "v1", uploadProgress: progress);
+        var samples = progress.Samples;
+        if (samples.Count < 3 || samples[0] != 0 || samples[^1] != content.Length ||
+            samples.Zip(samples.Skip(1)).Any(pair => pair.First >= pair.Second))
+            throw new InvalidOperationException("Upload progress did not track the bytes sent.");
         if (imported.State != "queued" || handler.Uploads != 1)
             throw new InvalidOperationException("The source was not queued exactly once.");
 
-        var resumed = await importer.ImportAsync(docId, inspected, "v1");
-        if (resumed.State != "queued" || handler.Uploads != 1)
+        samples.Clear();
+        var resumed = await importer.ImportAsync(docId, inspected, "v1", uploadProgress: progress);
+        if (resumed.State != "queued" || handler.Uploads != 1 || samples.Count != 0)
             throw new InvalidOperationException("Resuming a queued import retransmitted source bytes.");
 
         var index = await importer.GetIndexAsync(docId, 1);
@@ -78,6 +98,18 @@ internal static class ImportSmoke
         }
         catch (Exception error) when (error is InvalidDataException or DocumentSourceChangedException)
         {
+        }
+    }
+
+    private sealed class UploadProgress(CancellationTokenSource? stop = null) : IProgress<long>
+    {
+        public List<long> Samples { get; } = [];
+
+        public void Report(long sent)
+        {
+            Samples.Add(sent);
+            if (sent > 0)
+                stop?.Cancel();
         }
     }
 
