@@ -1,7 +1,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -93,15 +93,8 @@ def purge_deletions(engine):
                 deleted_documents.c.expires_at <= func.clock_timestamp()
             )
         )
-        candidates = db.execute(
-            select(documents.c.install_id, documents.c.doc_id)
-            .where(documents.c.state == "deleting")
-            .order_by(
-                documents.c.updated_at, documents.c.install_id, documents.c.doc_id
-            )
-            .limit(20)
-        ).all()
-    for install_id, doc_id in candidates:
+        cutoff = db.scalar(select(func.clock_timestamp()))
+    for install_id, doc_id in deletion_candidates(engine, cutoff):
         try:
             purge_document(engine, install_id, doc_id)
         except SQLAlchemyError as error:
@@ -117,6 +110,28 @@ def purge_deletions(engine):
                     )
                     .values(error_code="DELETION_RETRY_PENDING", updated_at=func.now())
                 )
+
+
+def deletion_candidates(engine, cutoff):
+    # Advance past busy readers without holding a connection during each purge.
+    columns = documents.c
+    order = (columns.updated_at, columns.install_id, columns.doc_id)
+    query = (
+        select(*order)
+        .where(columns.state == "deleting", columns.updated_at <= cutoff)
+        .order_by(*order)
+        .limit(20)
+    )
+    cursor = None
+    while True:
+        page = query if cursor is None else query.where(tuple_(*order) > cursor)
+        with engine.connect() as db:
+            rows = db.execute(page).all()
+        if not rows:
+            return
+        for row in rows:
+            yield row.install_id, row.doc_id
+        cursor = tuple(rows[-1])
 
 
 def purge_document(engine, install_id, doc_id):
