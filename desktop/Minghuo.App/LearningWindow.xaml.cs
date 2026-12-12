@@ -134,7 +134,7 @@ public partial class LearningWindow : Window
         UpdateSummary(update.Location);
     }
 
-    private void UpdateSummary(ReadingLocation? location)
+    internal void UpdateSummary(ReadingLocation? location)
     {
         if ((location is null && summaryLocation is null) || (location is not null && summaryLocation is not null &&
             location.DocumentId == summaryLocation.DocumentId && location.Revision == summaryLocation.Revision &&
@@ -231,22 +231,34 @@ public partial class LearningWindow : Window
         }
     }
 
-    private async void AskClick(object sender, RoutedEventArgs e)
+    private async void AskClick(object sender, RoutedEventArgs e) => await SendQuestionAsync(retry: false);
+
+    private async void RetryQuestionClick(object sender, RoutedEventArgs e) => await SendQuestionAsync(retry: true);
+
+    internal async Task SendQuestionAsync(bool retry)
     {
-        var text = Question.Text.Trim();
-        if (questionOperation is not null || summaryLocation is not ReadingLocation location || text.Length == 0 ||
-            closingChat.IsCancellationRequested)
+        var attempt = retry ? retryQuestion : null;
+        var text = attempt?.Text ?? Question.Text.Trim();
+        var location = retry ? attempt?.Location : summaryLocation;
+        if (questionOperation is not null || location is null || text.Length == 0 ||
+            closingChat.IsCancellationRequested || stopping)
             return;
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(closingChat.Token);
         questionOperation = operation;
         UpdateActions();
-        QuestionStatus.Text = "正在回答发起位置的问题…";
+        QuestionStatus.Text = $"正在回答{PositionText(location.AnchorId)}的问题…";
         try
         {
-            var attempt = retryQuestion;
-            if (attempt is null || attempt.Location.AnchorId != location.AnchorId ||
-                attempt.Location.Revision != location.Revision || attempt.Text != text)
+            if (attempt is not null && library.GetChatEpoch(document.Id) != attempt.Epoch)
             {
+                retryQuestion = null;
+                RefreshConversation();
+                QuestionStatus.Text = "原会话已清空，请重新提问。";
+                return;
+            }
+            if (attempt is null)
+            {
+                retryQuestion = null;
                 attempt = new QuestionAttempt(location, Guid.NewGuid(), library.GetChatEpoch(document.Id),
                     text, RecentContext(library.ReadRecentChat(document.Id, 3)));
                 retryQuestion = attempt;
@@ -259,9 +271,15 @@ public partial class LearningWindow : Window
                 return;
             var answer = string.Join(Environment.NewLine + Environment.NewLine,
                 result.Sections.Select(section => SectionLabel(section.Label) + Environment.NewLine + section.Text));
-            library.SaveChatTurn(document.Id, attempt.Epoch,
+            var saved = library.SaveChatTurn(document.Id, attempt.Epoch,
                 new ReadingChatTurn(attempt.Id, attempt.Location.Revision, attempt.Location.AnchorId, attempt.Text, answer));
             retryQuestion = null;
+            if (!saved)
+            {
+                RefreshConversation();
+                QuestionStatus.Text = "问答记录已更新，未重复保存本次回答。";
+                return;
+            }
             if (Question.Text.Trim() == text)
                 Question.Clear();
             RefreshConversation();
@@ -271,7 +289,7 @@ public partial class LearningWindow : Window
             JsonException or OperationCanceledException or SqliteException or CryptographicException)
         {
             if (!operation.IsCancellationRequested && ReferenceEquals(questionOperation, operation))
-                QuestionStatus.Text = "暂时无法完成问题。保留原文和位置后，可再次发送。";
+                QuestionStatus.Text = retryQuestion is null ? "无法读取本机问答，请稍后再试。" : "回答失败，可在原位置重试。";
         }
         finally
         {
@@ -470,8 +488,20 @@ public partial class LearningWindow : Window
         EndButton.IsEnabled = !stopping;
         DetailButton.IsEnabled = runningNow && !stopping && summaryLocation is not null && detailRequest is null;
         if (AskButton is not null)
+        {
+            AskButton.Content = retryQuestion is null ? "发送问题" : "在当前位置发送";
             AskButton.IsEnabled = runningNow && !stopping && questionOperation is null && summaryLocation is not null
-                && !string.IsNullOrWhiteSpace(Question.Text);
+                && !string.IsNullOrWhiteSpace(Question.Text) &&
+                !(retryQuestion?.Location.AnchorId == summaryLocation.AnchorId && retryQuestion?.Text == Question.Text.Trim());
+        }
+        if (RetryPanel is not null)
+        {
+            var failed = questionOperation is null ? retryQuestion : null;
+            RetryPanel.Visibility = failed is null ? Visibility.Collapsed : Visibility.Visible;
+            RetryQuestionButton.IsEnabled = failed is not null && !stopping && !closingChat.IsCancellationRequested;
+            RetryLabel.Text = failed is null ? "" : $"{PositionText(failed.Location.AnchorId)} · {failed.Text}";
+            RetryLabel.ToolTip = failed?.Text;
+        }
         if (ClearChatButton is not null)
             ClearChatButton.IsEnabled = !clearing && (hasConversation || questionOperation is not null || retryQuestion is not null);
         WindowChoices.IsEnabled = !runningNow && !stopping && confirmed is null;

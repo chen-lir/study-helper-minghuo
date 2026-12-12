@@ -40,7 +40,7 @@ internal static class LibrarySmoke
             bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(copy)) >= 0)
             throw new InvalidOperationException("The local database contains unprotected source details.");
 
-        await VerifyWindowAsync(sourceDirectory, origin);
+        await VerifyWindowAsync(sourceDirectory, origin, original);
 
         store.SaveStatus(new DocumentStatus(added.Id, original.DisplayName, "pdf", "queued", "queued",
             0, DateTimeOffset.UnixEpoch));
@@ -216,7 +216,7 @@ internal static class LibrarySmoke
         }
     }
 
-    private static async Task VerifyWindowAsync(string directory, string origin)
+    private static async Task VerifyWindowAsync(string directory, string origin, ImportSource original)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -227,7 +227,7 @@ internal static class LibrarySmoke
                 {
                     ShowActivated = false, ShowInTaskbar = false, Opacity = 0
                 };
-                window.Loaded += (_, _) =>
+                window.Loaded += async (_, _) =>
                 {
                     try
                     {
@@ -239,6 +239,7 @@ internal static class LibrarySmoke
                             throw new InvalidOperationException("The pending document cannot be resumed from the window.");
                         if (!((Button)window.FindName("RemoveButton")).IsEnabled)
                             throw new InvalidOperationException("The selected document cannot be removed from the window.");
+                        await QuestionRetrySmoke.RunAsync(directory, original);
                         completion.TrySetResult();
                     }
                     catch (Exception error)

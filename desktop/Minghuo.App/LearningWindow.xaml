@@ -23,6 +23,11 @@
                 </ScrollViewer>
                 <TextBox x:Name="Question" TextWrapping="Wrap" MinHeight="34" MaxHeight="90" MaxLength="2000"
                          TextChanged="QuestionChanged" AutomationProperties.Name="当前阅读问题" Margin="0,8,0,6" />
+                <DockPanel x:Name="RetryPanel" Visibility="Collapsed" Margin="0,0,0,8">
+                    <Button x:Name="RetryQuestionButton" Content="重试原问题" Click="RetryQuestionClick"
+                            DockPanel.Dock="Right" Padding="10,4" Margin="8,0,0,0" />
+                    <TextBlock x:Name="RetryLabel" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                </DockPanel>
                 <DockPanel>
                     <Button x:Name="ClearChatButton" Content="清空问答" Click="ClearChatClick"
                             DockPanel.Dock="Right" Padding="8,4" Margin="5,0,0,0" />
