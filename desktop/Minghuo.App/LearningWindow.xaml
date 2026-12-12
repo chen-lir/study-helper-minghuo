@@ -4,9 +4,21 @@
         Title="明惑 · 阅读定位" Width="388" SizeToContent="Height" ResizeMode="NoResize"
         Topmost="True" ShowActivated="False" Background="#F1F4F7" Foreground="#152436"
         FontFamily="Microsoft YaHei UI">
+    <Grid>
+    <DockPanel x:Name="Badge" Visibility="Collapsed" Background="#153755">
+        <TextBlock Text="⠿" Foreground="#C1DBEB" FontSize="18" Padding="6,9" Cursor="SizeAll"
+                   MouseLeftButtonDown="DragBadge" ToolTip="拖动到屏幕左侧或右侧停靠" />
+        <Button x:Name="ExpandButton" Click="ExpandClick" Background="#153755" Foreground="White"
+                BorderThickness="0" Padding="5,10,10,10" ToolTip="展开阅读浮层" />
+    </DockPanel>
+    <ScrollViewer x:Name="ReadingPanel" VerticalScrollBarVisibility="Auto">
     <StackPanel Margin="20">
-        <TextBlock x:Name="DocumentLabel" FontSize="17" FontWeight="SemiBold"
-                   TextTrimming="CharacterEllipsis" Margin="0,0,0,13" />
+        <DockPanel Margin="0,0,0,13">
+            <Button x:Name="CollapseButton" Content="收起" Click="CollapseClick" DockPanel.Dock="Right"
+                    Padding="9,3" Margin="8,0,0,0" />
+            <TextBlock x:Name="DocumentLabel" FontSize="17" FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        </DockPanel>
         <ComboBox x:Name="WindowChoices" DisplayMemberPath="Title" MinHeight="34"
                   SelectionChanged="OnSelectionChanged" AutomationProperties.Name="阅读窗口" />
         <TextBlock x:Name="Status" TextWrapping="Wrap" Margin="0,12,0,14" MinHeight="40"
@@ -46,4 +58,6 @@
             <Button x:Name="EndButton" Content="结束" Click="EndClick" Padding="12,6" />
         </WrapPanel>
     </StackPanel>
+    </ScrollViewer>
+    </Grid>
 </Window>
