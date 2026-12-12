@@ -173,7 +173,7 @@ public partial class LearningWindow : Window
             return;
         if (!target.IsCurrent())
         {
-            Status.Text = "所选窗口当前不可用，请恢复窗口后重试。";
+            Status.Text = "所选窗口不可用，请恢复窗口或重新选择阅读窗口。";
             return;
         }
 
@@ -225,7 +225,7 @@ public partial class LearningWindow : Window
         Status.Text = update.State switch
         {
             "matched" when update.Location is { } position => "共享中 · " + PositionText(position.AnchorId),
-            "different_document" => "共享中 · 标题与所选资料不匹配",
+            "different_document" => "共享中 · 请切回所选资料，或点击「切换窗口」重新选择。",
             "unavailable" => "共享中 · 正等待阅读窗口恢复",
             "capture_failed" => "共享已停止 · 无法采集所选窗口",
             "ended" => "共享已结束 · 阅读窗口已关闭",
@@ -517,6 +517,26 @@ public partial class LearningWindow : Window
     }
 
     private async void PauseClick(object sender, RoutedEventArgs e) => await StopAsync();
+
+    private async void SwitchWindowClick(object sender, RoutedEventArgs e)
+    {
+        if (stopping || closed)
+            return;
+        if (active is not null || confirmed is not null)
+            await StopAsync();
+        if (closed || closingChat.IsCancellationRequested)
+            return;
+
+        confirmed = null;
+        ClearSummary();
+        WindowChoices.SelectedIndex = -1;
+        WindowChoices.ItemsSource = WindowTarget.List();
+        Status.Text = WindowChoices.Items.Count == 0
+            ? "当前未共享。请打开阅读窗口，再点击「刷新窗口」。"
+            : "当前未共享。请选择阅读窗口，点击「确认共享」后开始。";
+        UpdateActions();
+    }
+
     private void EndClick(object sender, RoutedEventArgs e) => Close();
 
     private async void OnClosing(object? sender, CancelEventArgs e)
@@ -587,6 +607,8 @@ public partial class LearningWindow : Window
         StartButton.IsEnabled = !runningNow && !stopping && (confirmed is not null || WindowChoices.SelectedItem is WindowTarget);
         StartButton.Content = confirmed is not null ? "恢复共享" : "确认共享";
         PauseButton.IsEnabled = runningNow && !stopping;
+        SwitchWindowButton.Content = confirmed is null ? "刷新窗口" : "切换窗口";
+        SwitchWindowButton.IsEnabled = !stopping;
         EndButton.IsEnabled = !stopping;
         DetailButton.IsEnabled = runningNow && !stopping && summaryLocation is not null && detailRequest is null;
         if (AskButton is not null)

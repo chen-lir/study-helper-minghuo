@@ -2,8 +2,10 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Interop;
 using Minghuo.App;
 using Minghuo.Desktop.Core;
+using Minghuo.Windows;
 
 internal static class QuestionRetrySmoke
 {
@@ -51,6 +53,11 @@ internal static class QuestionRetrySmoke
             window.ExpandButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             if (!window.ReadingPanel.IsVisible || window.Question.Text != "New draft" || !window.RetryQuestionButton.IsEnabled)
                 throw new InvalidOperationException("Expanding lost the question draft or retry action.");
+            window.SwitchWindowButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            if (window.WindowChoices.SelectedIndex != -1 || !window.WindowChoices.IsEnabled ||
+                window.StartButton.IsEnabled || window.Summary.Visibility != Visibility.Collapsed ||
+                window.Question.Text != "New draft" || !window.RetryQuestionButton.IsEnabled)
+                throw new InvalidOperationException("Refreshing windows retained a location or lost the original question.");
             window.RetryQuestionButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             while (store.ReadRecentChat(doc.Id, 1).Count == 0)
@@ -64,16 +71,51 @@ internal static class QuestionRetrySmoke
                 throw new InvalidOperationException("A completed question was sent again.");
 
             handler.FailNext = true;
+            window.UpdateSummary(new ReadingLocation(doc.Id, 1, "page-2", 1));
             await window.SendQuestionAsync(retry: false);
             store.ClearChat(doc.Id);
             await window.SendQuestionAsync(retry: true);
             if (handler.Calls != 3 || store.ReadRecentChat(doc.Id, 1).Count != 0 ||
                 window.RetryPanel.Visibility != Visibility.Collapsed)
                 throw new InvalidOperationException("Retry reused a cleared conversation.");
+            await VerifySwitchAsync(window);
         }
         finally
         {
             window.Close();
+        }
+    }
+
+    private static async Task VerifySwitchAsync(LearningWindow window)
+    {
+        var fixture = new Window
+        {
+            Title = "Synthetic reader", ShowActivated = false, ShowInTaskbar = false,
+            Width = 160, Height = 100, Opacity = 0
+        };
+        fixture.Show();
+        try
+        {
+            var target = WindowTarget.TryCreate(new WindowInteropHelper(fixture).Handle)
+                ?? throw new InvalidOperationException("Synthetic window unavailable.");
+            window.WindowChoices.ItemsSource = new[] { target };
+            window.WindowChoices.SelectedIndex = 0;
+            if (!window.StartButton.IsEnabled || window.PauseButton.IsEnabled)
+                throw new InvalidOperationException("Selecting a window started sharing without confirmation.");
+            window.StartButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            if (!window.PauseButton.IsEnabled || window.WindowChoices.IsEnabled)
+                throw new InvalidOperationException("The confirmed window was not locked during sharing.");
+            window.SwitchWindowButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            while (!window.WindowChoices.IsEnabled)
+                await Task.Delay(10, timeout.Token);
+            if (window.WindowChoices.SelectedIndex != -1 || window.StartButton.IsEnabled ||
+                window.PauseButton.IsEnabled || window.ExpandButton.Content.ToString() != "明惑 · 空闲")
+                throw new InvalidOperationException("Switching failed to stop the old session and require new consent.");
+        }
+        finally
+        {
+            fixture.Close();
         }
     }
 

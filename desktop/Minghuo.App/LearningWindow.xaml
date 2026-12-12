@@ -19,8 +19,21 @@
             <TextBlock x:Name="DocumentLabel" FontSize="17" FontWeight="SemiBold"
                        TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
         </DockPanel>
-        <ComboBox x:Name="WindowChoices" DisplayMemberPath="Title" MinHeight="34"
-                  SelectionChanged="OnSelectionChanged" AutomationProperties.Name="阅读窗口" />
+        <DockPanel>
+            <Button x:Name="SwitchWindowButton" DockPanel.Dock="Right" Content="刷新窗口"
+                    Click="SwitchWindowClick" Margin="8,0,0,0" Padding="9,3" />
+            <ComboBox x:Name="WindowChoices" MinHeight="34" HorizontalContentAlignment="Stretch"
+                      SelectionChanged="OnSelectionChanged" AutomationProperties.Name="阅读窗口">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}" MaxWidth="300">
+                            <Run Text="{Binding ProcessName, Mode=OneWay}" FontWeight="SemiBold" />
+                            <Run Text=" · " /><Run Text="{Binding Title, Mode=OneWay}" />
+                        </TextBlock>
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
+        </DockPanel>
         <TextBlock x:Name="Status" TextWrapping="Wrap" Margin="0,12,0,14" MinHeight="40"
                    AutomationProperties.LiveSetting="Polite" />
         <TextBlock x:Name="Summary" TextWrapping="Wrap" Margin="0,0,0,12"
