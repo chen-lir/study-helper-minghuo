@@ -8,7 +8,7 @@ if (args is ["--wgc"])
     return;
 }
 
-if (args is [ "--live", _, _, _, _ ])
+if (args is [ "--live" or "--live-interrupt", _, _, _, _ ])
 {
     await LiveImportSmoke.RunAsync(args);
     return;
