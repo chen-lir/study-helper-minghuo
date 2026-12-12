@@ -56,6 +56,23 @@ public sealed class InstallationIdentity
 
     private static InstallationIdentity Load(string path)
     {
+        // A concurrent first launch can briefly hold the destination during File.Move.
+        const int sharingViolation = unchecked((int)0x80070020);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return ReadIdentity(path);
+            }
+            catch (IOException error) when (error.HResult == sharingViolation && attempt < 5)
+            {
+                Thread.Sleep(10 << attempt);
+            }
+        }
+    }
+
+    private static InstallationIdentity ReadIdentity(string path)
+    {
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (file.Length is < 1 or > MaxProtectedLength)
             throw new InvalidDataException("Invalid protected installation identity.");

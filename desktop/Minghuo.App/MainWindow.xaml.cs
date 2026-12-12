@@ -22,6 +22,8 @@ public partial class MainWindow : Window
     private bool busy;
     private bool refreshing;
     private bool syncingRemovals;
+    private CancellationTokenSource? currentUpload;
+    private Guid? uploadingDocument;
     private bool removalFailed;
     private int lastPendingRemovals;
     private string serviceOrigin = "";
@@ -93,7 +95,6 @@ public partial class MainWindow : Window
             if (choice != MessageBoxResult.Yes)
                 return;
             var record = store!.Add(source, "v1");
-            Reload(record.Id);
             await Upload(record, token);
         });
     }
@@ -358,12 +359,52 @@ public partial class MainWindow : Window
 
     private async Task Upload(LocalDocument record, CancellationToken token)
     {
-        Message.Text = "正在核对并上传文件…";
-        await EnsureRegistered(token);
-        var status = await client!.ImportAsync(record.Id, record.Source, record.ConsentVersion, token);
-        store!.SaveStatus(status);
-        Reload(record.Id);
-        Message.Text = "";
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        currentUpload = operation;
+        uploadingDocument = record.Id;
+        var total = record.Source.SizeBytes;
+        Message.Text = $"正在核对「{record.Source.DisplayName}」…";
+        UploadBar.Value = 0;
+        UploadBar.Maximum = total;
+        UploadBar.IsIndeterminate = true;
+        CancelUploadButton.IsEnabled = true;
+        UploadPanel.Visibility = Visibility.Visible;
+        var progress = new Progress<long>(sent =>
+        {
+            if (currentUpload != operation || operation.IsCancellationRequested)
+                return;
+            UploadBar.IsIndeterminate = false;
+            UploadBar.Value = sent;
+            Message.Text = sent == total
+                ? $"已发送 {total:N0} 字节，等待服务确认…"
+                : $"正在上传「{record.Source.DisplayName}」  {sent * 100 / total}%  ·  {sent:N0} / {total:N0} 字节";
+        });
+        try
+        {
+            Reload(record.Id);
+            await EnsureRegistered(operation.Token);
+            var status = await client!.ImportAsync(record.Id, record.Source, record.ConsentVersion, operation.Token, progress);
+            store!.SaveStatus(status);
+            Message.Text = "";
+        }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            Message.Text = "已停止本次上传。点击「继续上传」可核对云端状态，必要时重新发送文件。";
+        }
+        finally
+        {
+            currentUpload = null;
+            uploadingDocument = null;
+            UploadPanel.Visibility = Visibility.Collapsed;
+            if (!token.IsCancellationRequested)
+                Reload(record.Id);
+        }
+    }
+
+    private void CancelUploadClick(object sender, RoutedEventArgs e)
+    {
+        CancelUploadButton.IsEnabled = false;
+        currentUpload?.Cancel();
     }
 
     private async Task EnsureRegistered(CancellationToken token)
@@ -416,7 +457,7 @@ public partial class MainWindow : Window
     private void Reload(Guid? select = null)
     {
         select ??= (Documents.SelectedItem as DocumentRow)?.Document.Id;
-        var rows = store!.ReadAll().Select(document => new DocumentRow(document)).ToArray();
+        var rows = store!.ReadAll().Select(document => new DocumentRow(document, document.Id == uploadingDocument)).ToArray();
         Documents.ItemsSource = rows;
         Documents.SelectedItem = rows.FirstOrDefault(row => row.Document.Id == select);
         UpdateActions();
@@ -449,16 +490,17 @@ public partial class MainWindow : Window
         client?.Dispose();
     }
 
-    private sealed record DocumentRow(LocalDocument Document)
+    private sealed record DocumentRow(LocalDocument Document, bool Uploading)
     {
         public string Name => Document.Source.DisplayName;
         public string Format => Document.Source.Format.ToUpperInvariant();
         public string LocalTime => Document.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
-        public string State => Document.State switch
+        public string State => Uploading ? "上传中" : Document.State switch
         {
             "awaiting_upload" => "等待上传",
             "queued" => "排队中",
-            "parsing" or "graphing" => "分析中",
+            "parsing" => "分析中 · 解析原文",
+            "graphing" => "分析中 · 构建图谱",
             "ready" => "分析就绪",
             "failed" => Document.ErrorCode switch
             {

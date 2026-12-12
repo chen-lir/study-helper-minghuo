@@ -103,7 +103,8 @@ public sealed class DocumentImportClient : IDisposable
     }
 
     public async Task<DocumentStatus> ImportAsync(
-        Guid documentId, ImportSource source, string consentVersion, CancellationToken cancellationToken = default)
+        Guid documentId, ImportSource source, string consentVersion, CancellationToken cancellationToken = default,
+        IProgress<long>? uploadProgress = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(consentVersion);
         if (documentId == Guid.Empty)
@@ -139,13 +140,44 @@ public sealed class DocumentImportClient : IDisposable
         using (var upload = identity.CreateRequest(service, HttpMethod.Put, route + "/source"))
         {
             upload.Headers.Add("X-Content-SHA256", digest);
-            upload.Content = new StreamContent(file);
+            upload.Content = uploadProgress is null
+                ? new StreamContent(file)
+                : new UploadContent(file, uploadProgress);
             upload.Content.Headers.ContentLength = source.SizeBytes;
             upload.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
             using var reply = await SendAsync(upload, cancellationToken, TimeSpan.FromMinutes(5));
         }
 
         return await GetStatusAsync(documentId, cancellationToken);
+    }
+
+    private sealed class UploadContent(FileStream file, IProgress<long> progress) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = file.Length;
+            return true;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(
+            Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            file.Position = 0;
+            var buffer = new byte[64 * 1024];
+            progress.Report(0);
+            while (file.Position < file.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = await file.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (count == 0)
+                    throw new EndOfStreamException();
+                await stream.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                progress.Report(file.Position);
+            }
+        }
     }
 
     public async Task RetryAnalysisAsync(Guid documentId, Guid requestId, CancellationToken cancellationToken = default)
