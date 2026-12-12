@@ -136,22 +136,46 @@ public sealed class DocumentImportClient : IDisposable
                 return status;
         }
 
-        file.Position = 0;
-        using (var upload = identity.CreateRequest(service, HttpMethod.Put, route + "/source"))
+        using var deadline = Deadline(cancellationToken, TimeSpan.FromMinutes(5));
+        for (var attempt = 0; ; attempt++)
         {
+            using var upload = identity.CreateRequest(service, HttpMethod.Put, route + "/source");
             upload.Headers.Add("X-Content-SHA256", digest);
-            upload.Content = uploadProgress is null
-                ? new StreamContent(file)
-                : new UploadContent(file, uploadProgress);
+            upload.Content = new UploadContent(file, uploadProgress);
             upload.Content.Headers.ContentLength = source.SizeBytes;
             upload.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            using var reply = await SendAsync(upload, cancellationToken, TimeSpan.FromMinutes(5));
+            using var reply = await client.SendAsync(upload, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (reply.IsSuccessStatusCode)
+                break;
+            if (attempt >= 3 || !await IsBusyUploadAsync(reply, deadline.Token))
+                throw new HttpRequestException("The document upload failed.", null, reply.StatusCode);
+
+            // A cancelled upload can still be rolling back on the server.
+            await Task.Delay(TimeSpan.FromMilliseconds(250 << attempt), deadline.Token);
+            var current = await GetStatusAsync(documentId, deadline.Token);
+            if (current.State != "awaiting_upload")
+                return current;
         }
 
         return await GetStatusAsync(documentId, cancellationToken);
     }
 
-    private sealed class UploadContent(FileStream file, IProgress<long> progress) : HttpContent
+    private static async Task<bool> IsBusyUploadAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        if (response.StatusCode != HttpStatusCode.Conflict ||
+            response.Content.Headers.ContentType?.MediaType != "application/problem+json")
+            return false;
+        await using var stream = await response.Content.ReadAsStreamAsync(token);
+        using var payload = await ReadBoundedAsync(stream, 4096, token);
+        using var json = await JsonDocument.ParseAsync(payload, cancellationToken: token);
+        var problem = json.RootElement;
+        return problem.ValueKind == JsonValueKind.Object &&
+            problem.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String &&
+            code.GetString() == "REQUEST_IN_PROGRESS" &&
+            problem.TryGetProperty("retryable", out var retryable) && retryable.ValueKind == JsonValueKind.True;
+    }
+
+    private sealed class UploadContent(FileStream file, IProgress<long>? progress) : HttpContent
     {
         protected override bool TryComputeLength(out long length)
         {
@@ -167,7 +191,7 @@ public sealed class DocumentImportClient : IDisposable
         {
             file.Position = 0;
             var buffer = new byte[64 * 1024];
-            progress.Report(0);
+            progress?.Report(0);
             while (file.Position < file.Length)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -175,7 +199,7 @@ public sealed class DocumentImportClient : IDisposable
                 if (count == 0)
                     throw new EndOfStreamException();
                 await stream.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
-                progress.Report(file.Position);
+                progress?.Report(file.Position);
             }
         }
     }

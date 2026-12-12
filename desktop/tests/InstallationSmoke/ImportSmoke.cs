@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Minghuo.Desktop.Core;
@@ -34,18 +35,40 @@ internal static class ImportSmoke
         }
 
         var progress = new UploadProgress();
+        handler.ConflictCode = "DELETE_PENDING";
+        try
+        {
+            await importer.ImportAsync(docId, inspected, "v1");
+            throw new InvalidOperationException("A deletion conflict was retried.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
+        {
+            if (handler.StatusReads != 0)
+                throw new InvalidOperationException("An unrelated conflict triggered an upload retry.");
+        }
+        handler.ConflictCode = "REQUEST_IN_PROGRESS";
         var imported = await importer.ImportAsync(docId, inspected, "v1", uploadProgress: progress);
         var samples = progress.Samples;
         if (samples.Count < 3 || samples[0] != 0 || samples[^1] != content.Length ||
             samples.Zip(samples.Skip(1)).Any(pair => pair.First >= pair.Second))
             throw new InvalidOperationException("Upload progress did not track the bytes sent.");
-        if (imported.State != "queued" || handler.Uploads != 1)
+        if (imported.State != "queued" || handler.Uploads != 1 || handler.StatusReads != 2)
             throw new InvalidOperationException("The source was not queued exactly once.");
 
         samples.Clear();
         var resumed = await importer.ImportAsync(docId, inspected, "v1", uploadProgress: progress);
         if (resumed.State != "queued" || handler.Uploads != 1 || samples.Count != 0)
             throw new InvalidOperationException("Resuming a queued import retransmitted source bytes.");
+
+        using var concurrent = new FixtureService(identity.Id, docId, content)
+        {
+            ConflictCode = "REQUEST_IN_PROGRESS",
+            QueuedDuringConflict = true
+        };
+        using var competingClient = new DocumentImportClient(service, identity, concurrent);
+        var alreadyQueued = await competingClient.ImportAsync(docId, inspected, "v1", uploadProgress: progress);
+        if (alreadyQueued.State != "queued" || concurrent.Uploads != 0 || samples.Count != 0)
+            throw new InvalidOperationException("A concurrent upload was sent again after the status check.");
 
         var index = await importer.GetIndexAsync(docId, 1);
         if (index.DocumentId != docId || index.Revision != 1)
@@ -119,6 +142,9 @@ internal static class ImportSmoke
 
         public int Requests { get; private set; }
         public int Uploads { get; private set; }
+        public int StatusReads { get; private set; }
+        public string? ConflictCode { get; set; }
+        public bool QueuedDuringConflict { get; init; }
         public bool CorruptDigest { get; set; }
         public bool CorruptPostings { get; set; }
         public bool WrongParagraph { get; set; }
@@ -150,6 +176,14 @@ internal static class ImportSmoke
 
             if (path == reservation + "/source" && request.Method == HttpMethod.Put)
             {
+                if (ConflictCode is { } code)
+                {
+                    ConflictCode = null;
+                    return new HttpResponseMessage(HttpStatusCode.Conflict)
+                    {
+                        Content = JsonContent.Create(new { code, retryable = true }, mediaType: new("application/problem+json"))
+                    };
+                }
                 if (!request.Headers.GetValues("X-Content-SHA256").SequenceEqual([digest]) ||
                     request.Content?.Headers.ContentLength != source.Length ||
                     !(await request.Content.ReadAsByteArrayAsync(cancellationToken)).SequenceEqual(source))
@@ -159,7 +193,10 @@ internal static class ImportSmoke
             }
 
             if (path == reservation && request.Method == HttpMethod.Get)
+            {
+                StatusReads++;
                 return Status(HttpStatusCode.OK);
+            }
             if (path == reservation + "/index?revision=1" && request.Method == HttpMethod.Get)
                 return IndexResponse();
             if (path == reservation + "/anchors/paragraph-1/preview?revision=1" && request.Method == HttpMethod.Get)
@@ -212,7 +249,7 @@ internal static class ImportSmoke
 
         private HttpResponseMessage Status(HttpStatusCode status)
         {
-            var state = Uploads == 0 ? "awaiting_upload" : "queued";
+            var state = Uploads > 0 || (QueuedDuringConflict && StatusReads > 0) ? "queued" : "awaiting_upload";
             return new HttpResponseMessage(status)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new

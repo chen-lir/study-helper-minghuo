@@ -6,6 +6,18 @@ using Minghuo.Desktop.Core;
 
 internal static class LiveImportSmoke
 {
+    private sealed class InterruptUpload(CancellationTokenSource stop) : IProgress<long>
+    {
+        public long Sent { get; private set; }
+
+        public void Report(long sent)
+        {
+            Sent = sent;
+            if (sent >= 1024 * 1024)
+                stop.Cancel();
+        }
+    }
+
     public static async Task RunAsync(string[] args)
     {
         var directory = args[1];
@@ -34,6 +46,30 @@ internal static class LiveImportSmoke
         var database = Path.Combine(directory, $"live-{Guid.NewGuid():N}.sqlite3");
         var library = new LocalDocumentStore(database);
         var id = library.Add(document, "v1").Id;
+        if (args[0] == "--live-interrupt")
+        {
+            if (document.SizeBytes < 2 * 1024 * 1024)
+                throw new ArgumentException("The interruption test needs a synthetic file of at least 2 MiB.");
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(time.Token);
+            var progress = new InterruptUpload(stop);
+            try
+            {
+                await importer.ImportAsync(id, document, "v1", stop.Token, progress);
+                throw new InvalidOperationException("An interrupted upload completed unexpectedly.");
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested && !time.IsCancellationRequested)
+            {
+                if (progress.Sent < 1024 * 1024 || progress.Sent >= document.SizeBytes)
+                    throw new InvalidOperationException("The interruption did not occur mid-upload.");
+            }
+            library = new LocalDocumentStore(database);
+            var pending = library.ReadAll().Single();
+            var remote = await importer.GetStatusAsync(id, time.Token);
+            if (pending.Id != id || pending.State != "awaiting_upload" || remote.State != "awaiting_upload")
+                throw new InvalidOperationException("Interrupted upload advanced or lost its reservation.");
+            document = pending.Source;
+            Console.WriteLine($"Upload interrupted after {progress.Sent} bytes. Resuming the same reservation.");
+        }
         var status = await importer.ImportAsync(id, document, "v1", time.Token);
         while (status.State is "queued" or "parsing" or "graphing")
         {

@@ -10,6 +10,16 @@
 
 点击「取消上传」会停止本次请求并保留本机导入记录。选择「继续上传」时，客户端先查询服务状态。已排队的资料会直接刷新状态，仍需上传的资料将从文件开头重新发送。冒烟测试覆盖分块计数、途中取消、重新发送和已排队时避免重复上传。
 
+若前一次上传仍在回滚，服务可能返回可重试的 `409 REQUEST_IN_PROGRESS`。客户端分别等待 250、500 和 1000 毫秒，每次先查询状态，仅在仍等待上传时重发。三次重试共用原上传的五分钟时限。其他冲突交由调用方处理。
+
+在已迁移的本机 HTTPS 测试服务和 Worker 上，准备至少 2 MiB 的合成 PDF 或 DOCX，使用以下命令验证取消和恢复。证书文件应为该回环服务使用的公钥证书。
+
+~~~powershell
+dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- --live-interrupt artifacts/desktop-check https://localhost:36545 artifacts/test-cert.pem artifacts/sample.docx
+~~~
+
+测试在客户端写入 1 MiB 后取消请求，重开资料库并核对本机及云端的等待上传状态，随后沿用原文档 ID 上传，验证索引、预览、删除回执及源文件摘要。
+
 ## 复现
 
 在 Windows 上使用 .NET 10 SDK，从仓库根目录运行。
