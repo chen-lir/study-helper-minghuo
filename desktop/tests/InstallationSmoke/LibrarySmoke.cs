@@ -309,6 +309,50 @@ internal static class LibrarySmoke
         }
     }
 
+    private sealed class RefreshService : HttpMessageHandler
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int requests;
+        public int Requests => Volatile.Read(ref requests);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.Method == HttpMethod.Put)
+                return new HttpResponseMessage(HttpStatusCode.Created);
+            if (request.Method != HttpMethod.Get || !request.RequestUri!.AbsolutePath.StartsWith("/v1/documents/", StringComparison.Ordinal))
+                throw new InvalidOperationException("Unexpected refresh request.");
+            if (Interlocked.Increment(ref requests) == 1)
+            {
+                Started.SetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            // This pending import has no server reservation yet.
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+    }
+
+    private static async Task VerifyRefreshButtonAsync(MainWindow window, RefreshService handler)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var button = window.RefreshButton;
+        void Click() => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click();
+        await handler.Started.Task.WaitAsync(timeout.Token);
+        if (!button.IsEnabled || button.Content.ToString() != "停止查询" || !window.Message.Text.Contains("正在查询 1 份"))
+            throw new InvalidOperationException("Active status refresh has no cancel action.");
+        Click();
+        while (!button.IsEnabled)
+            await Task.Delay(10, timeout.Token);
+        if (button.Content.ToString() != "刷新状态" || !window.Message.Text.Contains("已停止查询") ||
+            !window.ResumeButton.IsEnabled || window.Documents.SelectedIndex != 0)
+            throw new InvalidOperationException("Cancelling refresh lost the selected pending import.");
+        Click();
+        while (!button.IsEnabled || button.Content.ToString() != "刷新状态")
+            await Task.Delay(10, timeout.Token);
+        if (handler.Requests != 2 || !window.Message.Text.Contains("已完成 1 份") || !window.ResumeButton.IsEnabled)
+            throw new InvalidOperationException("Manual refresh did not recover after cancellation.");
+    }
+
     private static async Task VerifyWindowAsync(string directory, string origin, ImportSource original)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -316,7 +360,9 @@ internal static class LibrarySmoke
         {
             try
             {
-                var window = new MainWindow(origin, directory)
+                using var handler = new RefreshService();
+                var window = new MainWindow(origin, directory,
+                    (service, identity) => new DocumentImportClient(service, identity, handler))
                 {
                     ShowActivated = false, ShowInTaskbar = false, Opacity = 0
                 };
@@ -332,6 +378,7 @@ internal static class LibrarySmoke
                             throw new InvalidOperationException("The pending document cannot be resumed from the window.");
                         if (!((Button)window.FindName("RemoveButton")).IsEnabled)
                             throw new InvalidOperationException("The selected document cannot be removed from the window.");
+                        await VerifyRefreshButtonAsync(window, handler);
                         await QuestionRetrySmoke.RunAsync(directory, original);
                         completion.TrySetResult();
                     }
