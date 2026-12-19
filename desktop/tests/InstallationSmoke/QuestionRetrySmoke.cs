@@ -34,7 +34,7 @@ internal static class QuestionRetrySmoke
         var epoch = store.GetChatEpoch(doc.Id);
         for (var i = 1; i <= 25; i++)
             store.SaveChatTurn(doc.Id, epoch, new ReadingChatTurn(Guid.NewGuid(), i == 25 ? 2 : 1,
-                i == 24 ? "page-99" : "page-1", $"Q{i:D2}", "Answer"));
+                i == 24 ? "page-99" : i == 1 ? "page-2" : "page-1", $"Q{i:D2}", "Answer"));
         var window = new LearningWindow(doc, pipeline, client, index, store)
         {
             ShowActivated = false, ShowInTaskbar = false, Opacity = 0
@@ -62,6 +62,8 @@ internal static class QuestionRetrySmoke
             CheckPage(1, 1);
             if (window.Conversation.Inlines.OfType<Hyperlink>().Count() != 1)
                 throw new InvalidOperationException("History navigation retained stale source links.");
+            VerifyHistoryPreview(window, handler);
+            CheckPage(1, 1);
             window.NewerChat.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             CheckPage(2, 13);
             if (window.Question.Text != "Draft" || handler.Calls != 0)
@@ -115,6 +117,44 @@ internal static class QuestionRetrySmoke
         {
             window.Close();
         }
+    }
+
+    private static void VerifyHistoryPreview(LearningWindow window, QuestionService handler)
+    {
+        var link = window.Conversation.Inlines.OfType<Hyperlink>().Single();
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var step = 0;
+        timer.Tick += (_, _) =>
+        {
+            var preview = window.OwnedWindows.OfType<SourcePreviewWindow>().FirstOrDefault();
+            if (preview is null)
+                return;
+            if (elapsed.Elapsed > TimeSpan.FromSeconds(5))
+            {
+                preview.Close();
+                return;
+            }
+            if (!preview.OpenAnchor.IsEnabled || preview.Page.Source is null)
+                return;
+            var away = step == 1;
+            if (preview.Anchors.SelectedIndex != (away ? 0 : 1) || preview.ReturnToSource.IsEnabled != away ||
+                preview.ReturnToSource.Visibility != Visibility.Visible)
+            {
+                preview.Close();
+                return;
+            }
+            if (++step == 3)
+                preview.Close();
+            else
+                (away ? preview.ReturnToSource : preview.PreviousAnchor)
+                    .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        };
+        timer.Start();
+        try { link.RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent)); }
+        finally { timer.Stop(); }
+        if (step != 3 || !handler.PreviewPages.SequenceEqual(new[] { 2, 1, 2 }))
+            throw new InvalidOperationException("History preview did not return to its original PDF page.");
     }
 
     private static async Task VerifySwitchAsync(LearningWindow window, Guid documentId)
@@ -177,10 +217,22 @@ internal static class QuestionRetrySmoke
         private string? original;
         private readonly Dictionary<Guid, string> explanations = new();
         public int Calls { get; private set; }
+        public List<int> PreviewPages { get; } = [];
         public bool FailNext { get; set; } = true;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
+            if (request.Method == HttpMethod.Get)
+            {
+                var page = Enumerable.Range(1, 2).Single(number => request.RequestUri?.PathAndQuery ==
+                    $"/v1/documents/{documentId:D}/anchors/page-{number}/preview?revision=1");
+                PreviewPages.Add(page);
+                // Synthetic one-pixel PNG for the WPF decoder.
+                var image = new ByteArrayContent(Convert.FromBase64String(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="));
+                image.Headers.ContentType = new("image/png");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = image };
+            }
             if (request.RequestUri?.AbsolutePath != $"/v1/documents/{documentId:D}/explanations")
                 throw new InvalidOperationException("Unexpected question target.");
             var payload = await request.Content!.ReadAsStringAsync(token);

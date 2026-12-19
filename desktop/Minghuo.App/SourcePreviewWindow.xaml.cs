@@ -11,6 +11,7 @@ public partial class SourcePreviewWindow : Window
 {
     private readonly DocumentImportClient client;
     private readonly VerifiedDocumentIndex index;
+    private readonly int sourceIndex;
     private readonly CancellationTokenSource closing = new();
 
     internal SourcePreviewWindow(DocumentImportClient client, VerifiedDocumentIndex index, string? anchorId = null)
@@ -20,8 +21,10 @@ public partial class SourcePreviewWindow : Window
         InitializeComponent();
         var choices = Choices(index).ToArray();
         Anchors.ItemsSource = choices;
-        Anchors.SelectedIndex = anchorId is null ? 0 : Array.FindIndex(choices, choice => choice.Id == anchorId);
-        if (anchorId is not null && Anchors.SelectedIndex >= 0)
+        sourceIndex = anchorId is null ? -1 : Array.FindIndex(choices, choice => choice.Id == anchorId);
+        Anchors.SelectedIndex = anchorId is null ? 0 : sourceIndex;
+        ReturnToSource.Visibility = sourceIndex >= 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (sourceIndex >= 0)
             Loaded += async (_, _) => await ShowSelectedAsync();
         Anchors.SelectionChanged += (_, _) => ResetPreview();
         ResetPreview();
@@ -34,7 +37,8 @@ public partial class SourcePreviewWindow : Window
     {
         if (sender is not System.Windows.Controls.Button { IsEnabled: true } || closing.IsCancellationRequested)
             return;
-        Anchors.SelectedIndex += sender == PreviousAnchor ? -1 : 1;
+        Anchors.SelectedIndex = sender == ReturnToSource
+            ? sourceIndex : Anchors.SelectedIndex + (sender == PreviousAnchor ? -1 : 1);
         await ShowSelectedAsync();
     }
 
@@ -43,6 +47,7 @@ public partial class SourcePreviewWindow : Window
         var current = Anchors.SelectedIndex;
         OpenAnchor.IsEnabled = Anchors.IsEnabled && current >= 0;
         PreviousAnchor.IsEnabled = OpenAnchor.IsEnabled && current > 0;
+        ReturnToSource.IsEnabled = OpenAnchor.IsEnabled && sourceIndex >= 0 && current != sourceIndex;
         NextAnchor.IsEnabled = OpenAnchor.IsEnabled && current + 1 < Anchors.Items.Count;
     }
 

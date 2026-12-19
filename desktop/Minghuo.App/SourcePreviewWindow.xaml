@@ -33,6 +33,7 @@
         <DockPanel Grid.Row="3" Margin="0,12,0,0" LastChildFill="False">
             <Button x:Name="PreviousAnchor" Content="上一处" Padding="12,6" Click="Navigate" />
             <Button x:Name="NextAnchor" Content="下一处" Padding="12,6" Margin="8,0,0,0" Click="Navigate" />
+            <Button x:Name="ReturnToSource" Content="返回出处" Padding="12,6" Margin="8,0,0,0" Click="Navigate" />
             <Button DockPanel.Dock="Right" Content="关闭预览" Padding="12,6" IsCancel="True" />
         </DockPanel>
     </Grid>
