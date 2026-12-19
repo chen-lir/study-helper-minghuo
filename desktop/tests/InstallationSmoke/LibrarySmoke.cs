@@ -244,8 +244,20 @@ internal static class LibrarySmoke
         if (failures != 3 || saved[records[4].Id].State != "ready" ||
             records.Take(4).Any(record => saved[record.Id].State != record.State))
             throw new InvalidOperationException("A failed status request disrupted other documents.");
-        using var stop = new CancellationTokenSource();
+        using var blocked = new StatusService(records);
+        using var pending = new DocumentImportClient(new Uri("https://example.invalid"), identity, blocked);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var inFlight = MainWindow.RefreshStatusesAsync(library, pending, records, stop.Token);
+        await blocked.ThreeStarted.Task.WaitAsync(deadline.Token);
         stop.Cancel();
+        try
+        {
+            await inFlight.WaitAsync(deadline.Token);
+            throw new InvalidOperationException("Active status queries ignored cancellation.");
+        }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+        if (blocked.Started != 3 || library.ReadAll().Any(row => row.State != saved[row.Id].State))
+            throw new InvalidOperationException("Cancellation started queued requests or changed saved states.");
         try
         {
             await MainWindow.RefreshStatusesAsync(library, service, records, stop.Token);
@@ -259,11 +271,14 @@ internal static class LibrarySmoke
         public TaskCompletionSource ThreeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int active;
+        private int started;
+        public int Started => Volatile.Read(ref started);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             try
             {
+                Interlocked.Increment(ref started);
                 var count = Interlocked.Increment(ref active);
                 if (count > 3)
                     throw new InvalidOperationException("Too many concurrent status requests.");
