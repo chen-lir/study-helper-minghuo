@@ -313,6 +313,7 @@ public partial class MainWindow : Window
         if (busy || refreshing || !IsVisible || store is null || client is null)
             return;
         refreshing = true;
+        RefreshButton.IsEnabled = false;
         try
         {
             await RefreshAsync(all: false, closing.Token);
@@ -325,6 +326,8 @@ public partial class MainWindow : Window
         finally
         {
             refreshing = false;
+            if (!closing.IsCancellationRequested)
+                UpdateActions();
         }
     }
 
@@ -350,30 +353,35 @@ public partial class MainWindow : Window
         IEnumerable<LocalDocument> records, CancellationToken token)
     {
         var failures = 0;
-        foreach (var record in records)
+        var writes = new object();
+        var options = new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = token };
+        await Parallel.ForEachAsync(records, options, async (record, cancellation) =>
         {
-            token.ThrowIfCancellationRequested();
+            cancellation.ThrowIfCancellationRequested();
             DocumentStatus status;
             try
             {
-                status = await service.GetStatusAsync(record.Id, token);
+                status = await service.GetStatusAsync(record.Id, cancellation);
             }
             catch (HttpRequestException error) when (
                 error.StatusCode == HttpStatusCode.NotFound && record.State == "awaiting_upload")
             {
                 // This local import may have been interrupted before the reservation reached the server.
-                continue;
+                return;
             }
-            catch (Exception error) when (!token.IsCancellationRequested &&
+            catch (Exception error) when (!cancellation.IsCancellationRequested &&
                 error is HttpRequestException or OperationCanceledException or IOException or InvalidDataException
                     or System.Text.Json.JsonException)
             {
-                failures++;
-                continue;
+                Interlocked.Increment(ref failures);
+                return;
             }
-            token.ThrowIfCancellationRequested();
-            library.SaveStatus(status);
-        }
+            lock (writes)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                library.SaveStatus(status);
+            }
+        });
         return failures;
     }
 
@@ -490,7 +498,7 @@ public partial class MainWindow : Window
     {
         var available = !busy && client is not null && store is not null;
         ImportButton.IsEnabled = available;
-        RefreshButton.IsEnabled = available;
+        RefreshButton.IsEnabled = available && !refreshing;
         ResumeButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "awaiting_upload" };
         RetryAnalysisButton.IsEnabled = available &&
