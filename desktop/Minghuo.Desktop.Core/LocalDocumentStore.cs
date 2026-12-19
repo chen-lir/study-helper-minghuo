@@ -389,18 +389,20 @@ public sealed class LocalDocumentStore
         finally { CryptographicOperations.ZeroMemory(raw); }
     }
 
-    public IReadOnlyList<ReadingChatTurn> ReadRecentChat(Guid documentId, int limit)
+    public IReadOnlyList<ReadingChatTurn> ReadRecentChat(Guid documentId, int limit, int offset = 0)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 100);
         using var db = Open();
         using var command = db.CreateCommand();
         command.CommandText = """
             SELECT protected_turn FROM chat_turns WHERE doc_id = $doc
-            ORDER BY saved_at DESC LIMIT $limit;
+            ORDER BY saved_at DESC LIMIT $limit OFFSET $offset;
             """;
         command.Parameters.AddWithValue("$doc", documentId.ToString("D"));
         command.Parameters.AddWithValue("$limit", limit);
+        command.Parameters.AddWithValue("$offset", offset);
         using var rows = command.ExecuteReader();
         var turns = new List<ReadingChatTurn>();
         while (rows.Read())

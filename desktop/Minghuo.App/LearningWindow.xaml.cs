@@ -26,6 +26,8 @@ public partial class LearningWindow : Window
     private QuestionAttempt? retryQuestion;
     private CancellationTokenSource? questionOperation;
     private bool hasConversation;
+    private const int ChatPageSize = 12;
+    private int chatOffset;
     private bool clearing;
     private CancellationTokenSource? detailRequest;
     private ExplanationReference? detailReference;
@@ -442,6 +444,8 @@ public partial class LearningWindow : Window
         questionOperation = null;
         retryQuestion = null;
         hasConversation = false;
+        chatOffset = 0;
+        HistoryActions.Visibility = Visibility.Collapsed;
         Conversation.Text = "";
         Question.Clear();
         QuestionStatus.Text = "本机问答已清空，正在同步清理云端回执。";
@@ -473,13 +477,41 @@ public partial class LearningWindow : Window
             UpdateActions();
     }
 
-    private void RefreshConversation()
+    private void BrowseChat(object sender, RoutedEventArgs e)
     {
-        var turns = library.ReadRecentChat(document.Id, 12);
+        if (sender is not Button { IsEnabled: true })
+            return;
+        try
+        {
+            RefreshConversation(chatOffset + (sender == OlderChat ? ChatPageSize : -ChatPageSize));
+        }
+        catch (Exception error) when (error is SqliteException or IOException or InvalidDataException or
+            JsonException or CryptographicException)
+        {
+            QuestionStatus.Text = "无法读取本机历史问答，请稍后重试。";
+        }
+    }
+
+    private void RefreshConversation(int offset = 0)
+    {
+        var turns = library.ReadRecentChat(document.Id, ChatPageSize + 1, offset);
+        if (offset > 0 && turns.Count == 0)
+        {
+            RefreshConversation();
+            return;
+        }
+        chatOffset = offset;
+        OlderChat.IsEnabled = turns.Count > ChatPageSize;
+        NewerChat.IsEnabled = offset > 0;
+        HistoryActions.Visibility = OlderChat.IsEnabled || NewerChat.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
         hasConversation = turns.Count > 0;
         Conversation.Text = string.Join(Environment.NewLine + Environment.NewLine,
-            turns.Select(turn => PositionText(turn.AnchorId) + " · 提问" + Environment.NewLine + turn.Question
+            turns.TakeLast(ChatPageSize).Select(turn => PositionText(turn.AnchorId) + " · 提问" + Environment.NewLine + turn.Question
                 + Environment.NewLine + turn.Answer));
+        if (offset == 0)
+            ChatScroll.ScrollToEnd();
+        else
+            ChatScroll.ScrollToTop();
     }
 
     private static IReadOnlyList<ChatMessage> RecentContext(IReadOnlyList<ReadingChatTurn> turns)
