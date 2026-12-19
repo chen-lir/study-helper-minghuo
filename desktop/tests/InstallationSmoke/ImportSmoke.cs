@@ -10,6 +10,21 @@ internal static class ImportSmoke
     public static async Task RunAsync(InstallationIdentity identity, string directory)
     {
         var path = Path.Combine(directory, $"document-{Guid.NewGuid():N}.pdf");
+        async Task CheckRejection(string file, string reason)
+        {
+            try { await DocumentImportClient.InspectAsync(file); }
+            catch (ImportValidationException error) when (error.Message.Contains(reason) &&
+                !error.Message.Contains(Path.GetFileName(file))) { return; }
+            throw new InvalidOperationException("Missing local import rejection reason.");
+        }
+        await CheckRejection(Path.ChangeExtension(path, ".doc"), "仅支持");
+        await File.WriteAllBytesAsync(path, []);
+        await CheckRejection(path, "为空");
+        await File.WriteAllTextAsync(path, "invalid");
+        await CheckRejection(path, "扩展名");
+        using (var large = File.OpenWrite(path))
+            large.SetLength(50 * 1024 * 1024 + 1);
+        await CheckRejection(path, "50 MiB");
         var content = new byte[150_123];
         "%PDF-1.7\nsynthetic desktop import fixture"u8.CopyTo(content);
         await File.WriteAllBytesAsync(path, content);

@@ -27,6 +27,11 @@ public sealed class ImportSource
     public string Sha256 { get; }
 }
 
+public sealed class ImportValidationException : IOException
+{
+    internal ImportValidationException(string message) : base(message) { }
+}
+
 public sealed class DocumentSourceChangedException() : IOException("The selected document has changed.")
 {
 }
@@ -82,20 +87,22 @@ public sealed class DocumentImportClient : IDisposable
         {
             ".pdf" => "pdf",
             ".docx" => "docx",
-            _ => throw new InvalidDataException("Unsupported document format.")
+            _ => throw new ImportValidationException("仅支持 PDF 和 DOCX 文件。请先将其他格式另存为 PDF 或 DOCX。")
         };
 
         await using var stream = OpenSource(fullPath);
         var size = stream.Length;
-        if (size is < 1 or > MaxSourceBytes)
-            throw new InvalidDataException("The document must be between 1 byte and 50 MiB.");
+        if (size == 0)
+            throw new ImportValidationException("文件为空，请确认文件已保存或下载完成。");
+        if (size > MaxSourceBytes)
+            throw new ImportValidationException($"文件超过 {MaxSourceBytes / 1024 / 1024} MiB，请压缩或拆分后再导入。");
 
         var prefix = new byte[5];
         var read = await stream.ReadAtLeastAsync(prefix, prefix.Length, false, cancellationToken);
         if (read != prefix.Length || (format == "pdf"
                 ? !prefix.AsSpan().SequenceEqual("%PDF-"u8)
                 : !prefix.AsSpan(0, 4).SequenceEqual("PK\u0003\u0004"u8)))
-            throw new InvalidDataException("The file signature does not match its document format.");
+            throw new ImportValidationException("文件内容与扩展名不符，请用原应用重新导出 PDF 或 DOCX 文件。");
 
         stream.Position = 0;
         var hash = await SHA256.HashDataAsync(stream, cancellationToken);

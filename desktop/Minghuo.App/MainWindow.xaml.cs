@@ -498,6 +498,7 @@ public partial class MainWindow : Window
             if (!closing.IsCancellationRequested)
                 Message.Text = error switch
                 {
+                    ImportValidationException validation => validation.Message,
                     InvalidDataException => "文件格式、文件内容或服务响应无效，请核对所选文件。",
                     HttpRequestException or OperationCanceledException => "暂时无法连接或完成请求，请稍后刷新或继续上传。",
                     SqliteException or CryptographicException => "无法读写本机资料库。",
@@ -532,6 +533,10 @@ public partial class MainWindow : Window
                 var selected = await DocumentImportClient.InspectAsync(path, token);
                 token.ThrowIfCancellationRequested();
                 return library.Relocate(record, selected);
+            }
+            catch (ImportValidationException error)
+            {
+                title = $"请重选「{name}」的原始版本。{error.Message}";
             }
             catch (InvalidDataException)
             {
