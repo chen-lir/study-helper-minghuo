@@ -24,28 +24,36 @@ public partial class SourcePreviewWindow : Window
         Anchors.SelectedIndex = anchorId is null ? 0 : Array.FindIndex(choices, choice => choice.Id == anchorId);
         if (anchorId is not null && Anchors.SelectedIndex >= 0)
             Loaded += async (_, _) => await ShowSelectedAsync();
-        OpenAnchor.IsEnabled = Anchors.SelectedItem is not null;
-        Position.Text = OpenAnchor.IsEnabled ? "选择要查看的原文位置。" : "没有可预览的原文位置。";
+        Anchors.SelectionChanged += (_, _) => ResetPreview();
+        ResetPreview();
         Closed += (_, _) => closing.Cancel();
     }
 
     private async void ShowSelected(object sender, RoutedEventArgs e) => await ShowSelectedAsync();
 
-    private async Task ShowSelectedAsync()
+    private void ResetPreview()
     {
-        if (Anchors.SelectedItem is not AnchorChoice selected)
-            return;
-        OpenAnchor.IsEnabled = false;
-        Anchors.IsEnabled = false;
+        OpenAnchor.Content = "查看位置";
+        OpenAnchor.IsEnabled = Anchors.IsEnabled && Anchors.SelectedItem is not null;
+        Position.Text = Anchors.SelectedItem is null ? "没有可预览的原文位置。" : "选择要查看的原文位置。";
+        PreviewScroll.ScrollToTop();
         Page.Source = null;
         Page.Visibility = Visibility.Collapsed;
         Paragraph.Clear();
         Paragraph.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task ShowSelectedAsync()
+    {
+        if (!OpenAnchor.IsEnabled || closing.IsCancellationRequested || Anchors.SelectedItem is not AnchorChoice selected)
+            return;
+        Anchors.IsEnabled = false;
+        ResetPreview();
         Position.Text = "正在加载原文…";
         try
         {
             var preview = await client.GetPreviewAsync(index.DocumentId, index.Revision, selected.Id, closing.Token);
-            if (closing.IsCancellationRequested)
+            if (closing.IsCancellationRequested || !ReferenceEquals(Anchors.SelectedItem, selected))
                 return;
             switch (preview)
             {
@@ -73,14 +81,17 @@ public partial class SourcePreviewWindow : Window
         catch (Exception error) when (error is IOException or HttpRequestException or JsonException
             or OperationCanceledException or NotSupportedException or InvalidDataException or ArgumentException)
         {
-            if (!closing.IsCancellationRequested)
-                Position.Text = "暂时无法查看此位置，请刷新文档状态后重试。";
+            if (!closing.IsCancellationRequested && ReferenceEquals(Anchors.SelectedItem, selected))
+            {
+                OpenAnchor.Content = "重试预览";
+                Position.Text = $"{selected.Label} 加载失败。可重试预览，若仍失败请刷新文档状态。";
+            }
         }
         finally
         {
             if (!closing.IsCancellationRequested)
             {
-                OpenAnchor.IsEnabled = true;
+                OpenAnchor.IsEnabled = Anchors.SelectedItem is not null;
                 Anchors.IsEnabled = true;
             }
         }

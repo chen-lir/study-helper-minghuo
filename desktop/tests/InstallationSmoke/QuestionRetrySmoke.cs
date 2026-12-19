@@ -27,6 +27,7 @@ internal static class QuestionRetrySmoke
         var index = LocatorSmoke.MakeIndex("page", [["first example"], ["second example"]], doc.Id);
         var pipeline = new WindowReadingPipeline(new ReadingLocator(index), new UnusedOcr());
         var identity = InstallationIdentity.LoadOrCreate(Path.Combine(directory, "retry.dpapi"));
+        await PreviewRetrySmoke.RunAsync(doc.Id, identity);
         using var handler = new QuestionService(doc.Id);
         using var client = new DocumentImportClient(new Uri("https://example.invalid"), identity, handler);
         var window = new LearningWindow(doc, pipeline, client, index, store)
