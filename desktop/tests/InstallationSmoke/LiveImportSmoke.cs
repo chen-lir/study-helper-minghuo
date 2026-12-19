@@ -2,10 +2,33 @@ using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Minghuo.Desktop.Core;
 
 internal static class LiveImportSmoke
 {
+    private sealed class RecoveryTransport(HttpMessageHandler inner, Guid id, bool interrupt) : DelegatingHandler(inner)
+    {
+        private int checks;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (request.Method == HttpMethod.Put && path.StartsWith("/v1/installations/", StringComparison.Ordinal))
+                return base.SendAsync(request, token);
+            if (request.Method == HttpMethod.Get && path == $"/v1/documents/{id:D}")
+            {
+                if (interrupt && Interlocked.Increment(ref checks) == 1)
+                {
+                    Console.WriteLine("Simulating HTTP 503 for the first recovery query.");
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                }
+                return base.SendAsync(request, token);
+            }
+            throw new InvalidOperationException("Unexpected network activity during library recovery.");
+        }
+    }
+
     private sealed class InterruptUpload(CancellationTokenSource stop) : IProgress<long>
     {
         public long Sent { get; private set; }
@@ -20,14 +43,15 @@ internal static class LiveImportSmoke
 
     public static async Task RunAsync(string[] args)
     {
-        var directory = args[1];
+        var directory = Path.Combine(args[1], $"live-{Guid.NewGuid():N}");
         var origin = new Uri(args[2]);
         using var certificate = X509CertificateLoader.LoadCertificateFromFile(args[3]);
-        if (!origin.IsLoopback)
-            throw new ArgumentException("The live smoke test requires a loopback service.");
+        if (!origin.IsLoopback || origin.Scheme != Uri.UriSchemeHttps || origin.UserInfo.Length != 0 ||
+            origin.PathAndQuery != "/" || origin.Fragment.Length != 0)
+            throw new ArgumentException("The live smoke test requires a loopback HTTPS origin.");
 
         var expected = certificate.GetCertHash(HashAlgorithmName.SHA256);
-        using var handler = new SocketsHttpHandler
+        SocketsHttpHandler Transport() => new()
         {
             AllowAutoRedirect = false,
             SslOptions = new SslClientAuthenticationOptions
@@ -38,15 +62,19 @@ internal static class LiveImportSmoke
                     CryptographicOperations.FixedTimeEquals(expected, remote.GetCertHash(HashAlgorithmName.SHA256))
             }
         };
-        var identity = InstallationIdentity.LoadOrCreate(Path.Combine(directory, $"live-{Guid.NewGuid():N}.dpapi"));
-        using var importer = new DocumentImportClient(origin, identity, handler);
-        using var time = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var authority = origin.GetLeftPart(UriPartial.Authority);
+        var profile = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(authority)));
+        var root = Path.Combine(directory, profile);
+        var identity = InstallationIdentity.LoadOrCreate(Path.Combine(root, "installation.dpapi"));
+        using var importer = new DocumentImportClient(origin, identity, Transport());
+        using var time = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         await importer.RegisterAsync(time.Token);
         var document = await DocumentImportClient.InspectAsync(args[4], time.Token);
-        var database = Path.Combine(directory, $"live-{Guid.NewGuid():N}.sqlite3");
+        var database = Path.Combine(root, "library.sqlite3");
         var library = new LocalDocumentStore(database);
         var id = library.Add(document, "v1").Id;
-        if (args[0] == "--live-interrupt")
+        var interrupt = args[0] == "--live-interrupt";
+        if (interrupt)
         {
             if (document.SizeBytes < 2 * 1024 * 1024)
                 throw new ArgumentException("The interruption test needs a synthetic file of at least 2 MiB.");
@@ -70,14 +98,24 @@ internal static class LiveImportSmoke
             document = pending.Source;
             Console.WriteLine($"Upload interrupted after {progress.Sent} bytes. Resuming the same reservation.");
         }
-        var status = await importer.ImportAsync(id, document, "v1", time.Token);
-        while (status.State is "queued" or "parsing" or "graphing")
+        // Simulate exiting after the server received the bytes but before saving its response locally.
+        await importer.ImportAsync(id, document, "v1", time.Token);
+        HttpMessageHandler RecoveryClient() => new RecoveryTransport(Transport(), id, interrupt);
+        await LibrarySmoke.RunWindowAsync(authority, directory, RecoveryClient, async window =>
         {
-            await Task.Delay(250, time.Token);
-            status = await importer.GetStatusAsync(id, time.Token);
-        }
-        if (status.State != "ready")
-            throw new InvalidOperationException($"Unexpected live analysis state: {status.State}.");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(55));
+            while (!window.LearnButton.IsEnabled || !window.PreviewButton.IsEnabled)
+            {
+                if (library.ReadAll().Single().State == "failed")
+                    throw new InvalidOperationException("Background analysis failed during recovery.");
+                await Task.Delay(250, timeout.Token);
+            }
+            if (window.ResumeButton.IsEnabled || window.Documents.SelectedIndex != 0 || window.Documents.Items.Count != 1)
+                throw new InvalidOperationException("Recovery lost or duplicated the selected import.");
+        }, TimeSpan.FromSeconds(60));
+        var status = new LocalDocumentStore(database).ReadAll().Single();
+        if (status.Id != id || status.State != "ready" || status.Revision < 1)
+            throw new InvalidOperationException("The restored document was not persisted as ready.");
         var index = await importer.GetIndexAsync(id, status.Revision, time.Token);
         if (index.DocumentId != id || index.Payload.GetProperty("spans").GetArrayLength() == 0)
             throw new InvalidOperationException("The live document index is invalid.");
@@ -106,6 +144,6 @@ internal static class LiveImportSmoke
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Gone)
         {
         }
-        Console.WriteLine("Live HTTPS import, index, source preview, and document removal checks passed.");
+        Console.WriteLine("Live HTTPS import, desktop recovery, index, source preview, and document removal checks passed.");
     }
 }

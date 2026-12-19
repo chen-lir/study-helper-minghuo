@@ -21,6 +21,10 @@ public partial class MainWindow : Window
     private bool registered;
     private bool busy;
     private bool refreshing;
+    private bool reloadWhenIdle;
+    private readonly HashSet<Guid> pendingAtStartup = [];
+    private int recoveryAttempts;
+    private long nextRecoveryAt;
     private CancellationTokenSource? manualQuery;
     private bool syncingRemovals;
     private CancellationTokenSource? currentUpload;
@@ -70,6 +74,9 @@ public partial class MainWindow : Window
             client = createClient(service,
                 InstallationIdentity.LoadOrCreate(Path.Combine(directory, "installation.dpapi")));
             Reload();
+            foreach (var row in Documents.Items.OfType<DocumentRow>())
+                if (row.Document.State == "awaiting_upload")
+                    pendingAtStartup.Add(row.Document.Id);
             ShowRemovalStatus();
             Message.Text = Documents.Items.Count == 0 ? "请选择 PDF 或 DOCX 文件。" : "";
             timer.Start();
@@ -310,6 +317,8 @@ public partial class MainWindow : Window
         RefreshButton.IsEnabled = false;
         try
         {
+            if (reloadWhenIdle)
+                Reload();
             await RefreshAsync(all: false, closing.Token);
         }
         catch (Exception error) when (IsExpected(error))
@@ -328,7 +337,20 @@ public partial class MainWindow : Window
     private async Task RefreshAsync(bool all, CancellationToken token)
     {
         await SyncRemovalsAsync(token);
-        var records = store!.ReadAll().Where(document => all || document.State is "queued" or "parsing" or "graphing").ToArray();
+        // The service may have committed an upload just before the previous session exited.
+        var recover = pendingAtStartup.Count > 0 && (all || Environment.TickCount64 >= nextRecoveryAt);
+        var records = store!.ReadAll().Where(document => all ||
+            document.State is "queued" or "parsing" or "graphing" ||
+            (recover && document.State == "awaiting_upload" && pendingAtStartup.Contains(document.Id))).ToArray();
+        if (recover && !all)
+        {
+            // Bound startup traffic even if registration itself fails while offline.
+            recoveryAttempts++;
+            if (recoveryAttempts == 3)
+                pendingAtStartup.Clear();
+            else
+                nextRecoveryAt = Environment.TickCount64 + (recoveryAttempts == 1 ? 10_000 : 30_000);
+        }
         var pendingChat = store.ReadPendingChatClears();
         if (records.Length == 0 && pendingChat.Count == 0)
             return;
@@ -344,7 +366,10 @@ public partial class MainWindow : Window
         }
         try
         {
-            failures = await RefreshStatusesAsync(store, client!, records, query.Token);
+            var failedIds = await RefreshStatusesAsync(store, client!, records, query.Token);
+            failures = failedIds.Count;
+            if (recover)
+                pendingAtStartup.IntersectWith(failedIds);
         }
         catch (OperationCanceledException) when (query.IsCancellationRequested && !token.IsCancellationRequested)
         {
@@ -356,7 +381,9 @@ public partial class MainWindow : Window
             if (!token.IsCancellationRequested)
                 UpdateActions();
         }
-        if ((all || !busy) && !token.IsCancellationRequested)
+        if (!all && busy)
+            reloadWhenIdle = true;
+        else if (!token.IsCancellationRequested)
         {
             Reload();
             Message.Text = cancelled ? "已停止查询，保留本次刷新结果。后台分析继续进行。"
@@ -367,10 +394,10 @@ public partial class MainWindow : Window
             await client!.SyncChatClearsAsync(store, token);
     }
 
-    internal static async Task<int> RefreshStatusesAsync(LocalDocumentStore library, DocumentImportClient service,
+    internal static async Task<IReadOnlySet<Guid>> RefreshStatusesAsync(LocalDocumentStore library, DocumentImportClient service,
         IEnumerable<LocalDocument> records, CancellationToken token)
     {
-        var failures = 0;
+        var failures = new HashSet<Guid>();
         var writes = new object();
         var options = new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = token };
         await Parallel.ForEachAsync(records, options, async (record, cancellation) =>
@@ -391,7 +418,8 @@ public partial class MainWindow : Window
                 error is HttpRequestException or OperationCanceledException or IOException or InvalidDataException
                     or System.Text.Json.JsonException)
             {
-                Interlocked.Increment(ref failures);
+                lock (writes)
+                    failures.Add(record.Id);
                 return;
             }
             lock (writes)
@@ -557,6 +585,7 @@ public partial class MainWindow : Window
         var rows = store!.ReadAll().Select(document => new DocumentRow(document, document.Id == uploadingDocument)).ToArray();
         Documents.ItemsSource = rows;
         Documents.SelectedItem = rows.FirstOrDefault(row => row.Document.Id == select);
+        reloadWhenIdle = false;
         UpdateActions();
     }
 

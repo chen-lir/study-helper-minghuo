@@ -25,7 +25,7 @@ python -m minghuo.worker --tesseract path/to/tesseract.exe
 | 条目 | 当前证据及剩余条件 |
 | --- | --- |
 | AC-01 | 待验证。需要两个目标版本的已安装桌面应用以及焦点和窗口交互记录 |
-| AC-02 | Windows 桌面核心通过 HTTPS 导入普通 PDF、双语扫描 PDF 和 DOCX，并下载并验证索引。文件选择界面、浮层状态和选择阅读窗口待验证 |
+| AC-02 | 本机 HTTPS 联调覆盖普通 PDF、双语扫描 PDF 和 DOCX。重开 WPF 资料窗口后可自动恢复分析状态，启用阅读定位与预览入口。手动选文件、确认上传与选择外部阅读窗口待验证 |
 | AC-03 | 后端验证摘要错误和断流回滚、重传幂等、加密/空白 PDF 拒绝和 Worker 租约恢复。桌面资料窗口已显示分析失败原因，可重试的失败保留原文档 ID 与重试请求。双 Windows 手工验收待完成 |
 | AC-04 至 AC-06 | 待验证。需要阅读器矩阵、桌面定位和真实模型讲解 |
 | AC-07 至 AC-08 | 已有解析器物理页和 DOCX 锚点测试。桌面出处预览与阅读位置保持待验证 |
@@ -50,6 +50,29 @@ dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- ar
 ~~~powershell
 dotnet run --project desktop/tests/InstallationSmoke -c Release --no-build -- --live artifacts/desktop-check https://127.0.0.1:8443 artifacts/test-cert.pem artifacts/synthetic.pdf
 ~~~
+
+## Windows 上传恢复联调
+
+在有交互桌面的 Windows x64 会话中，使用 PowerShell 7.4 或以上版本和 .NET 10 SDK。先按上文完成锁定还原。准备 Tesseract 5、简体中文和英文语言包。LiveImport 还需 Python 3.12 及锁定的后端开发依赖、PostgreSQL 16 的 bin 目录和中文字体。默认使用微软雅黑，其他字体可通过 `-Font` 指定。下面的示例假定工具在 PATH 或仓库的 artifacts/tools 目录。
+
+~~~powershell
+$ocr = @{
+    Tesseract = 'artifacts/tools/tesseract/tesseract.exe'
+    Tessdata = 'artifacts/tools/tessdata'
+}
+./scripts/test-windows.ps1 -Profile Native -ArtifactDirectory artifacts/windows @ocr
+./scripts/test-windows.ps1 -Profile LiveImport -PostgresBin artifacts/tools/postgres/bin @ocr
+~~~
+
+可用 `-Dotnet` 和 `-Python` 指定可执行文件。部分 Windows PostgreSQL 发行版在含中文的路径下初始化 UTF-8 数据库会失败。此时可从指向仓库的临时 ASCII 盘符运行，并使用 ASCII 路径的工具和输出目录。
+
+Native 使用合成窗口验证单窗口采集、真实中英文 OCR、定位和资料切换。LiveImport 在回环地址启动独立数据库、HTTPS API 和 Worker，运行迁移，并生成普通 PDF、双语扫描 PDF 和 DOCX。脚本临时生成数据库口令和测试证书，无需提供线上凭据。完成后清理测试库、临时密钥和样本，在输出目录的本次运行子目录中写入 `live-import.json`，记录样本摘要、用时和删除回执数。
+
+每个用例在上传完成后故意跳过本机状态保存，重新打开 WPF 资料窗口。恢复阶段仅允许注册安装实例和查询原文档状态。程序检查原记录是否进入就绪状态、是否保留选中项，再读取索引、预览首个位置、删除资料并校验电脑上的原件摘要。最终查询数据库，确认每份资料都有删除回执，且文档、原件分块、分析任务、索引和讲解证据均已清除。
+
+DOCX 用例还会在发出 1 MiB 后取消上传，复用原文档 ID 重传，并在窗口首次查询时模拟一次 HTTP 503。对启动时待核对的资料，自动查询失败后分别至少间隔 10 秒、30 秒再试，共最多三轮。已确认仍需上传或尚未预留的资料等待用户点击“继续上传”。用户也可主动刷新状态。
+
+以上用例模拟丢失回执和重开窗口。强制结束操作系统进程、跨机器网络故障、真实阅读器和双 Windows 手工验收需单独验证。
 
 ## 原文预览
 
