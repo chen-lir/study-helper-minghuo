@@ -31,7 +31,24 @@ internal static class LibrarySmoke
 
         var copy = Path.Combine(sourceDirectory, "file-moved.pdf");
         File.Copy(originalPath, copy);
-        var moved = store.Relocate(restored, await DocumentImportClient.InspectAsync(copy));
+        var alternate = Directory.CreateDirectory(Path.Combine(sourceDirectory, "alternate"));
+        var wrong = Path.Combine(alternate.FullName, original.DisplayName);
+        await File.WriteAllTextAsync(wrong, "%PDF-1.7\nsynthetic local librarX");
+        if (new FileInfo(wrong).Length != original.SizeBytes)
+            throw new InvalidOperationException("Mismatch fixture must have the same length.");
+        var choices = new Queue<string?>([wrong, null, wrong, copy]);
+        string? SelectOriginal(string title)
+        {
+            if (!title.Contains(original.DisplayName) || title.Contains("不匹配") != (choices.Count % 2 == 1))
+                throw new InvalidOperationException("Original file selection did not explain the mismatch.");
+            return choices.Dequeue();
+        }
+        var cancelled = await MainWindow.ReselectOriginalAsync(store, restored, SelectOriginal, CancellationToken.None);
+        if (cancelled is not null || store.ReadAll().Single().Source.Path != originalPath)
+            throw new InvalidOperationException("Cancelling after a mismatch changed the approved import.");
+        var moved = await MainWindow.ReselectOriginalAsync(store, restored, SelectOriginal, CancellationToken.None);
+        if (moved is null || moved.Id != added.Id || choices.Count != 0)
+            throw new InvalidOperationException("Reselecting the original did not preserve its identity.");
         if (moved.Source.DisplayName != original.DisplayName || store.ReadAll().Single().Source.Path != copy)
             throw new InvalidOperationException("Replacing a path changed the original document reservation.");
 
