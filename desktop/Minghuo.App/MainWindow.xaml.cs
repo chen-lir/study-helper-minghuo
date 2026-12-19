@@ -110,25 +110,9 @@ public partial class MainWindow : Window
         await RunAsync(async token =>
         {
             var record = row.Document;
-            await EnsureRegistered(token);
             try
             {
-                var status = await client!.GetStatusAsync(record.Id, token);
-                store!.SaveStatus(status);
-                Reload(record.Id);
-                if (status.State != "awaiting_upload")
-                {
-                    Message.Text = "";
-                    return;
-                }
-            }
-            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
-            {
-                // The prior reservation may not have reached the service.
-            }
-            try
-            {
-                await Upload(record, token);
+                await Upload(record, token, resume: true);
             }
             catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or DocumentSourceChangedException)
             {
@@ -140,7 +124,7 @@ public partial class MainWindow : Window
                 }
                 var selected = await DocumentImportClient.InspectAsync(path, token);
                 record = store!.Relocate(record, selected);
-                await Upload(record, token);
+                await Upload(record, token, resume: true);
             }
         });
     }
@@ -421,13 +405,13 @@ public partial class MainWindow : Window
         return failures;
     }
 
-    private async Task Upload(LocalDocument record, CancellationToken token)
+    private async Task Upload(LocalDocument record, CancellationToken token, bool resume = false)
     {
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(token);
         currentUpload = operation;
-        uploadingDocument = record.Id;
+        uploadingDocument = resume ? null : record.Id;
         var total = record.Source.SizeBytes;
-        Message.Text = $"正在核对「{record.Source.DisplayName}」…";
+        Message.Text = resume ? "正在核对云端上传状态…" : $"正在核对「{record.Source.DisplayName}」…";
         UploadBar.Value = 0;
         UploadBar.Maximum = total;
         UploadBar.IsIndeterminate = true;
@@ -447,6 +431,28 @@ public partial class MainWindow : Window
         {
             Reload(record.Id);
             await EnsureRegistered(operation.Token);
+            if (resume)
+            {
+                try
+                {
+                    var remote = await client!.GetStatusAsync(record.Id, operation.Token);
+                    operation.Token.ThrowIfCancellationRequested();
+                    store!.SaveStatus(remote);
+                    if (remote.State != "awaiting_upload")
+                    {
+                        Message.Text = "已同步云端状态，无需重复上传。";
+                        return;
+                    }
+                }
+                catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // The prior reservation may not have reached the service.
+                }
+                operation.Token.ThrowIfCancellationRequested();
+                uploadingDocument = record.Id;
+                Reload(record.Id);
+                Message.Text = $"正在核对「{record.Source.DisplayName}」…";
+            }
             var status = await client!.ImportAsync(record.Id, record.Source, record.ConsentVersion, operation.Token, progress);
             store!.SaveStatus(status);
             Message.Text = "";

@@ -311,20 +311,31 @@ internal static class LibrarySmoke
 
     private sealed class RefreshService : HttpMessageHandler
     {
+        public TaskCompletionSource ResumeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int requests;
         public int Requests => Volatile.Read(ref requests);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
-            if (request.Method == HttpMethod.Put)
+            if (request.Method == HttpMethod.Put && request.RequestUri!.AbsolutePath.StartsWith("/v1/installations/", StringComparison.Ordinal))
                 return new HttpResponseMessage(HttpStatusCode.Created);
             if (request.Method != HttpMethod.Get || !request.RequestUri!.AbsolutePath.StartsWith("/v1/documents/", StringComparison.Ordinal))
                 throw new InvalidOperationException("Unexpected refresh request.");
-            if (Interlocked.Increment(ref requests) == 1)
+            var attempt = Interlocked.Increment(ref requests);
+            if (attempt is 1 or 3)
             {
-                Started.SetResult();
+                (attempt == 1 ? Started : ResumeStarted).SetResult();
                 await Task.Delay(Timeout.Infinite, token);
+            }
+            if (attempt >= 4)
+            {
+                var id = Guid.Parse(request.RequestUri.Segments[^1]);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(new DocumentStatus(id, "sample.pdf", "pdf", "queued", "queued",
+                        0, DateTimeOffset.UnixEpoch))
+                };
             }
             // This pending import has no server reservation yet.
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -351,6 +362,22 @@ internal static class LibrarySmoke
             await Task.Delay(10, timeout.Token);
         if (handler.Requests != 2 || !window.Message.Text.Contains("已完成 1 份") || !window.ResumeButton.IsEnabled)
             throw new InvalidOperationException("Manual refresh did not recover after cancellation.");
+
+        window.ResumeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await handler.ResumeStarted.Task.WaitAsync(timeout.Token);
+        if (!window.CancelUploadButton.IsEnabled || window.UploadPanel.Visibility != Visibility.Visible)
+            throw new InvalidOperationException("Cloud verification cannot be cancelled.");
+        window.CancelUploadButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        while (!window.ResumeButton.IsEnabled)
+            await Task.Delay(10, timeout.Token);
+        if (window.UploadPanel.Visibility != Visibility.Collapsed || !window.Message.Text.Contains("已停止"))
+            throw new InvalidOperationException("Cancelled verification did not restore the pending import.");
+        window.ResumeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        while (!window.ImportButton.IsEnabled)
+            await Task.Delay(10, timeout.Token);
+        if (window.ResumeButton.IsEnabled || !window.Message.Text.Contains("无需重复上传") ||
+            window.UploadPanel.Visibility != Visibility.Collapsed)
+            throw new InvalidOperationException("Resume failed to recognize the existing cloud upload.");
     }
 
     private static async Task VerifyWindowAsync(string directory, string origin, ImportSource original)
