@@ -258,7 +258,7 @@ internal static class LibrarySmoke
         handler.Release.SetResult();
         var failures = await refresh;
         var saved = library.ReadAll().ToDictionary(record => record.Id);
-        if (failures != 3 || saved[records[4].Id].State != "ready" ||
+        if (!failures.SetEquals([records[0].Id, records[2].Id, records[3].Id]) || saved[records[4].Id].State != "ready" ||
             records.Take(4).Any(record => saved[record.Id].State != record.State))
             throw new InvalidOperationException("A failed status request disrupted other documents.");
         using var blocked = new StatusService(records);
@@ -399,14 +399,26 @@ internal static class LibrarySmoke
 
     private static async Task VerifyWindowAsync(string directory, string origin, ImportSource original)
     {
+        using var handler = new RefreshService();
+        await RunWindowAsync(origin, directory, () => handler, async window =>
+        {
+            if (!window.RemoveButton.IsEnabled)
+                throw new InvalidOperationException("The selected document cannot be removed from the window.");
+            await VerifyRefreshButtonAsync(window, handler);
+            await QuestionRetrySmoke.RunAsync(directory, original);
+        }, TimeSpan.FromSeconds(10));
+    }
+
+    internal static async Task RunWindowAsync(string origin, string directory, Func<HttpMessageHandler> transport,
+        Func<MainWindow, Task> verify, TimeSpan timeout)
+    {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             try
             {
-                using var handler = new RefreshService();
                 var window = new MainWindow(origin, directory,
-                    (service, identity) => new DocumentImportClient(service, identity, handler))
+                    (service, identity) => new DocumentImportClient(service, identity, transport()))
                 {
                     ShowActivated = false, ShowInTaskbar = false, Opacity = 0
                 };
@@ -414,16 +426,13 @@ internal static class LibrarySmoke
                 {
                     try
                     {
-                        var grid = (DataGrid)window.FindName("Documents");
+                        var grid = window.Documents;
                         if (grid.Items.Count != 1)
                             throw new InvalidOperationException("The window did not load the saved document.");
                         grid.SelectedIndex = 0;
-                        if (!((Button)window.FindName("ResumeButton")).IsEnabled)
+                        if (!window.ResumeButton.IsEnabled)
                             throw new InvalidOperationException("The pending document cannot be resumed from the window.");
-                        if (!((Button)window.FindName("RemoveButton")).IsEnabled)
-                            throw new InvalidOperationException("The selected document cannot be removed from the window.");
-                        await VerifyRefreshButtonAsync(window, handler);
-                        await QuestionRetrySmoke.RunAsync(directory, original);
+                        await verify(window);
                         completion.TrySetResult();
                     }
                     catch (Exception error)
@@ -446,7 +455,7 @@ internal static class LibrarySmoke
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        await completion.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await completion.Task.WaitAsync(timeout);
         if (!thread.Join(TimeSpan.FromSeconds(5)))
             throw new InvalidOperationException("The desktop test window did not close.");
     }
