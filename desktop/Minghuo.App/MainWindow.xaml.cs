@@ -336,25 +336,45 @@ public partial class MainWindow : Window
         if (records.Length == 0 && pendingChat.Count == 0)
             return;
         await EnsureRegistered(token);
+        var failures = await RefreshStatusesAsync(store, client!, records, token);
+        if ((all || !busy) && !token.IsCancellationRequested)
+        {
+            Reload();
+            Message.Text = failures == 0 ? "" : $"有 {failures} 份资料未能刷新，已保留原状态，请稍后重试。";
+        }
+        if (pendingChat.Count > 0)
+            await client!.SyncChatClearsAsync(store, token);
+    }
+
+    internal static async Task<int> RefreshStatusesAsync(LocalDocumentStore library, DocumentImportClient service,
+        IEnumerable<LocalDocument> records, CancellationToken token)
+    {
+        var failures = 0;
         foreach (var record in records)
         {
+            token.ThrowIfCancellationRequested();
+            DocumentStatus status;
             try
             {
-                store!.SaveStatus(await client!.GetStatusAsync(record.Id, token));
+                status = await service.GetStatusAsync(record.Id, token);
             }
             catch (HttpRequestException error) when (
                 error.StatusCode == HttpStatusCode.NotFound && record.State == "awaiting_upload")
             {
                 // This local import may have been interrupted before the reservation reached the server.
+                continue;
             }
+            catch (Exception error) when (!token.IsCancellationRequested &&
+                error is HttpRequestException or OperationCanceledException or IOException or InvalidDataException
+                    or System.Text.Json.JsonException)
+            {
+                failures++;
+                continue;
+            }
+            token.ThrowIfCancellationRequested();
+            library.SaveStatus(status);
         }
-        if (pendingChat.Count > 0)
-            await client!.SyncChatClearsAsync(store, token);
-        if ((all || !busy) && !token.IsCancellationRequested)
-        {
-            Reload();
-            Message.Text = "";
-        }
+        return failures;
     }
 
     private async Task Upload(LocalDocument record, CancellationToken token)

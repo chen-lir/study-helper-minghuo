@@ -41,6 +41,7 @@ internal static class LibrarySmoke
             throw new InvalidOperationException("The local database contains unprotected source details.");
 
         await VerifyWindowAsync(sourceDirectory, origin, original);
+        await VerifyStatusRefreshAsync(sourceDirectory, original);
 
         store.SaveStatus(new DocumentStatus(added.Id, original.DisplayName, "pdf", "queued", "queued",
             0, DateTimeOffset.UnixEpoch));
@@ -224,6 +225,49 @@ internal static class LibrarySmoke
             if (request.Method != HttpMethod.Delete || request.RequestUri?.PathAndQuery != path || request.Content is not null)
                 throw new InvalidOperationException("Cleanup sent more than the document ID and old epoch.");
             return Task.FromResult(new HttpResponseMessage(Available ? HttpStatusCode.NoContent : HttpStatusCode.ServiceUnavailable));
+        }
+    }
+
+    private static async Task VerifyStatusRefreshAsync(string directory, ImportSource original)
+    {
+        var library = new LocalDocumentStore(Path.Combine(directory, "refresh.sqlite3"));
+        var records = Enumerable.Range(0, 5).Select(_ => library.Add(original, "v1")).ToArray();
+        var identity = InstallationIdentity.LoadOrCreate(Path.Combine(directory, "refresh.dpapi"));
+        using var handler = new StatusService(records);
+        using var service = new DocumentImportClient(new Uri("https://example.invalid"), identity, handler);
+        var failures = await MainWindow.RefreshStatusesAsync(library, service, records, CancellationToken.None);
+        var saved = library.ReadAll().ToDictionary(record => record.Id);
+        if (failures != 3 || saved[records[4].Id].State != "ready" ||
+            records.Take(4).Any(record => saved[record.Id].State != record.State))
+            throw new InvalidOperationException("A failed status request disrupted other documents.");
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        try
+        {
+            await MainWindow.RefreshStatusesAsync(library, service, records, stop.Token);
+            throw new InvalidOperationException("Status refresh swallowed caller cancellation.");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    }
+
+    private sealed class StatusService(LocalDocument[] records) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var i = Array.FindIndex(records, record => request.RequestUri?.AbsolutePath == $"/v1/documents/{record.Id:D}");
+            return Task.FromResult(i switch
+            {
+                0 => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+                1 => new HttpResponseMessage(HttpStatusCode.NotFound),
+                2 => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{") },
+                3 => throw new TaskCanceledException("Synthetic timeout"),
+                4 => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(new DocumentStatus(records[i].Id, "sample.pdf", "pdf",
+                        "ready", "ready", 1, DateTimeOffset.UtcNow))
+                },
+                _ => throw new InvalidOperationException("Unexpected document status request.")
+            });
         }
     }
 
