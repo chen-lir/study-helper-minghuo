@@ -116,15 +116,13 @@ public partial class MainWindow : Window
             }
             catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or DocumentSourceChangedException)
             {
-                var path = ChooseDocument();
-                if (path is null)
+                var replacement = await ReselectOriginalAsync(store!, record, title => ChooseDocument(title), token);
+                if (replacement is null)
                 {
-                    Message.Text = "继续上传时，请重新选择原来的文件。";
+                    Message.Text = "已取消选择，原记录已保留。若要上传修改后的文件，请重新导入。";
                     return;
                 }
-                var selected = await DocumentImportClient.InspectAsync(path, token);
-                record = store!.Relocate(record, selected);
-                await Upload(record, token, resume: true);
+                await Upload(replacement, token, resume: true);
             }
         });
     }
@@ -518,9 +516,33 @@ public partial class MainWindow : Window
         error is IOException or UnauthorizedAccessException or InvalidDataException or HttpRequestException
             or OperationCanceledException or SqliteException or CryptographicException or System.Text.Json.JsonException;
 
-    private string? ChooseDocument()
+    internal static async Task<LocalDocument?> ReselectOriginalAsync(LocalDocumentStore library, LocalDocument record,
+        Func<string, string?> choose, CancellationToken token)
     {
-        var dialog = new OpenFileDialog { Filter = "PDF 和 Word 文档|*.pdf;*.docx", CheckFileExists = true };
+        var name = record.Source.DisplayName;
+        var title = $"原文件已移动或更改，请选择「{name}」的原始版本";
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var path = choose(title);
+            if (path is null)
+                return null;
+            try
+            {
+                var selected = await DocumentImportClient.InspectAsync(path, token);
+                token.ThrowIfCancellationRequested();
+                return library.Relocate(record, selected);
+            }
+            catch (InvalidDataException)
+            {
+                title = $"文件不匹配，请重选「{name}」的原始版本，或取消后重新导入";
+            }
+        }
+    }
+
+    private string? ChooseDocument(string title = "选择要导入的资料")
+    {
+        var dialog = new OpenFileDialog { Title = title, Filter = "PDF 和 Word 文档|*.pdf;*.docx", CheckFileExists = true };
         return dialog.ShowDialog(this) == true ? dialog.FileName : null;
     }
 
