@@ -31,14 +31,17 @@ public partial class MainWindow : Window
 
     private readonly string? configured;
     private readonly string dataRoot;
+    private readonly Func<Uri, InstallationIdentity, DocumentImportClient> createClient;
 
     public MainWindow() : this(Environment.GetEnvironmentVariable("MINGHUO_SERVICE_URL"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Minghuo"))
     {
     }
 
-    internal MainWindow(string? configured, string dataRoot)
+    internal MainWindow(string? configured, string dataRoot,
+        Func<Uri, InstallationIdentity, DocumentImportClient>? createClient = null)
     {
+        this.createClient = createClient ?? ((service, identity) => new DocumentImportClient(service, identity));
         this.configured = configured;
         this.dataRoot = dataRoot;
         InitializeComponent();
@@ -64,7 +67,7 @@ public partial class MainWindow : Window
             var profile = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(origin)));
             var directory = Path.Combine(dataRoot, profile);
             store = new LocalDocumentStore(Path.Combine(directory, "library.sqlite3"));
-            client = new DocumentImportClient(service,
+            client = createClient(service,
                 InstallationIdentity.LoadOrCreate(Path.Combine(directory, "installation.dpapi")));
             Reload();
             ShowRemovalStatus();
@@ -354,6 +357,7 @@ public partial class MainWindow : Window
         if (all && records.Length > 0)
         {
             manualQuery = query;
+            Message.Text = $"正在查询 {records.Length} 份资料的分析状态…";
             UpdateActions();
         }
         try
@@ -373,8 +377,9 @@ public partial class MainWindow : Window
         if ((all || !busy) && !token.IsCancellationRequested)
         {
             Reload();
-            Message.Text = cancelled ? "已停止本次查询，已刷新的状态已保留，后台分析继续进行。"
-                : failures == 0 ? "" : $"有 {failures} 份资料未能刷新，已保留原状态，请稍后重试。";
+            Message.Text = cancelled ? "已停止查询，保留本次刷新结果。后台分析继续进行。"
+                : failures > 0 ? $"有 {failures} 份资料未能刷新，已保留原状态，请稍后重试。"
+                : all && records.Length > 0 ? $"已完成 {records.Length} 份资料的状态查询。" : "";
         }
         if (pendingChat.Count > 0)
             await client!.SyncChatClearsAsync(store, token);
