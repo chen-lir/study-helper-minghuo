@@ -235,7 +235,11 @@ internal static class LibrarySmoke
         var identity = InstallationIdentity.LoadOrCreate(Path.Combine(directory, "refresh.dpapi"));
         using var handler = new StatusService(records);
         using var service = new DocumentImportClient(new Uri("https://example.invalid"), identity, handler);
-        var failures = await MainWindow.RefreshStatusesAsync(library, service, records, CancellationToken.None);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var refresh = MainWindow.RefreshStatusesAsync(library, service, records, deadline.Token);
+        await handler.ThreeStarted.Task.WaitAsync(deadline.Token);
+        handler.Release.SetResult();
+        var failures = await refresh;
         var saved = library.ReadAll().ToDictionary(record => record.Id);
         if (failures != 3 || saved[records[4].Id].State != "ready" ||
             records.Take(4).Any(record => saved[record.Id].State != record.State))
@@ -252,10 +256,29 @@ internal static class LibrarySmoke
 
     private sealed class StatusService(LocalDocument[] records) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        public TaskCompletionSource ThreeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int active;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            try
+            {
+                var count = Interlocked.Increment(ref active);
+                if (count > 3)
+                    throw new InvalidOperationException("Too many concurrent status requests.");
+                if (count == 3)
+                    ThreeStarted.TrySetResult();
+                await Release.Task.WaitAsync(token);
+                return Respond(request);
+            }
+            finally { Interlocked.Decrement(ref active); }
+        }
+
+        private HttpResponseMessage Respond(HttpRequestMessage request)
         {
             var i = Array.FindIndex(records, record => request.RequestUri?.AbsolutePath == $"/v1/documents/{record.Id:D}");
-            return Task.FromResult(i switch
+            return i switch
             {
                 0 => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
                 1 => new HttpResponseMessage(HttpStatusCode.NotFound),
@@ -267,7 +290,7 @@ internal static class LibrarySmoke
                         "ready", "ready", 1, DateTimeOffset.UtcNow))
                 },
                 _ => throw new InvalidOperationException("Unexpected document status request.")
-            });
+            };
         }
     }
 
