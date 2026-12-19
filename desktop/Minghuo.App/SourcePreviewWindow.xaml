@@ -19,7 +19,7 @@
         <TextBlock x:Name="Position" Grid.Row="1" Margin="0,12,0,10" TextWrapping="Wrap"
                    AutomationProperties.LiveSetting="Polite" />
         <Border Grid.Row="2" Background="White" BorderBrush="#C7D1DD" BorderThickness="1">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <ScrollViewer x:Name="PreviewScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Margin="12">
                     <Image x:Name="Page" Stretch="Uniform" Visibility="Collapsed"
                            AutomationProperties.Name="PDF 原文页" />

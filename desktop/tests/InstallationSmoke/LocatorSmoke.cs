@@ -72,7 +72,11 @@ internal static class LocatorSmoke
     internal static VerifiedDocumentIndex MakeIndex(string kind, string[][] sources, Guid? documentId = null)
     {
         var id = documentId ?? Guid.NewGuid();
-        var anchors = sources.Select((_, i) => new { id = $"{kind}-{i + 1}", kind }).ToArray();
+        var anchors = sources.Select((_, i) => new
+        {
+            id = $"{kind}-{i + 1}", kind,
+            paragraphOrdinal = kind == "paragraph" ? i + 1 : (int?)null
+        }).ToArray();
         var spans = sources.Select((lines, i) => new
         {
             id = $"span-{i + 1}", anchorId = anchors[i].id, ordinal = i + 1,
