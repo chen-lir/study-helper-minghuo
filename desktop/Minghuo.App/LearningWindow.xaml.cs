@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -21,6 +22,7 @@ public partial class LearningWindow : Window
     private readonly WindowReadingPipeline pipeline;
     private readonly DocumentImportClient client;
     private readonly VerifiedDocumentIndex index;
+    private readonly HashSet<string> previewAnchors;
     private readonly LocalDocumentStore library;
     private readonly CancellationTokenSource closingChat = new();
     private QuestionAttempt? retryQuestion;
@@ -56,6 +58,7 @@ public partial class LearningWindow : Window
         this.pipeline = pipeline;
         this.client = client;
         this.index = index;
+        previewAnchors = SourcePreviewWindow.Choices(index).Select(choice => choice.Id).ToHashSet(StringComparer.Ordinal);
         this.library = library;
         InitializeComponent();
         DocumentLabel.Text = document.Source.DisplayName;
@@ -446,7 +449,7 @@ public partial class LearningWindow : Window
         hasConversation = false;
         chatOffset = 0;
         HistoryActions.Visibility = Visibility.Collapsed;
-        Conversation.Text = "";
+        Conversation.Inlines.Clear();
         Question.Clear();
         QuestionStatus.Text = "本机问答已清空，正在同步清理云端回执。";
         clearing = true;
@@ -505,9 +508,23 @@ public partial class LearningWindow : Window
         NewerChat.IsEnabled = offset > 0;
         HistoryActions.Visibility = OlderChat.IsEnabled || NewerChat.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
         hasConversation = turns.Count > 0;
-        Conversation.Text = string.Join(Environment.NewLine + Environment.NewLine,
-            turns.TakeLast(ChatPageSize).Select(turn => PositionText(turn.AnchorId) + " · 提问" + Environment.NewLine + turn.Question
-                + Environment.NewLine + turn.Answer));
+        Conversation.Inlines.Clear();
+        foreach (var turn in turns.TakeLast(ChatPageSize))
+        {
+            if (Conversation.Inlines.Count > 0)
+                Conversation.Inlines.Add(new Run(Environment.NewLine + Environment.NewLine));
+            var anchor = turn.AnchorId;
+            var label = PositionText(anchor);
+            if (index.DocumentId == document.Id && turn.Revision == index.Revision && previewAnchors.Contains(anchor))
+            {
+                var link = new Hyperlink(new Run(label)) { ToolTip = "查看提问时的原文" };
+                link.Click += (_, _) => new SourcePreviewWindow(client, index, anchor) { Owner = this }.ShowDialog();
+                Conversation.Inlines.Add(link);
+            }
+            else
+                Conversation.Inlines.Add(new Run(label + "（原文不可用）"));
+            Conversation.Inlines.Add(new Run(" · 提问" + Environment.NewLine + turn.Question + Environment.NewLine + turn.Answer));
+        }
         if (offset == 0)
             ChatScroll.ScrollToEnd();
         else

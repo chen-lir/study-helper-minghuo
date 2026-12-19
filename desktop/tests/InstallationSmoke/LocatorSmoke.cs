@@ -75,6 +75,7 @@ internal static class LocatorSmoke
         var anchors = sources.Select((_, i) => new
         {
             id = $"{kind}-{i + 1}", kind,
+            filePage = kind == "page" ? i + 1 : (int?)null,
             paragraphOrdinal = kind == "paragraph" ? i + 1 : (int?)null
         }).ToArray();
         var spans = sources.Select((lines, i) => new

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Documents;
 using System.Windows.Interop;
 using Minghuo.App;
 using Minghuo.Desktop.Core;
@@ -32,7 +33,8 @@ internal static class QuestionRetrySmoke
         using var client = new DocumentImportClient(new Uri("https://example.invalid"), identity, handler);
         var epoch = store.GetChatEpoch(doc.Id);
         for (var i = 1; i <= 25; i++)
-            store.SaveChatTurn(doc.Id, epoch, new ReadingChatTurn(Guid.NewGuid(), 1, "page-1", $"Q{i:D2}", "Answer"));
+            store.SaveChatTurn(doc.Id, epoch, new ReadingChatTurn(Guid.NewGuid(), i == 25 ? 2 : 1,
+                i == 24 ? "page-99" : "page-1", $"Q{i:D2}", "Answer"));
         var window = new LearningWindow(doc, pipeline, client, index, store)
         {
             ShowActivated = false, ShowInTaskbar = false, Opacity = 0
@@ -43,17 +45,23 @@ internal static class QuestionRetrySmoke
             void CheckPage(int start, int end)
             {
                 var expected = Enumerable.Range(start, end - start + 1).Select(i => $"Q{i:D2}");
-                var actual = window.Conversation.Text.Split(Environment.NewLine).Where(line => line.StartsWith('Q'));
+                var actual = window.Conversation.Inlines.OfType<Run>()
+                    .SelectMany(run => run.Text.ReplaceLineEndings("\n").Split('\n')).Where(line => line.StartsWith('Q'));
                 if (!actual.SequenceEqual(expected) || window.OlderChat.IsEnabled != (start > 1) ||
                     window.NewerChat.IsEnabled != (end < 25))
                     throw new InvalidOperationException("Incorrect local conversation page or navigation boundary.");
             }
             CheckPage(14, 25);
+            if (window.Conversation.Inlines.OfType<Hyperlink>().Count() != 10 ||
+                window.Conversation.Inlines.OfType<Run>().Count(run => run.Text.Contains("原文不可用")) != 2)
+                throw new InvalidOperationException("History linked an unavailable source or a different revision.");
             window.Question.Text = "Draft";
             window.OlderChat.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             CheckPage(2, 13);
             window.OlderChat.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             CheckPage(1, 1);
+            if (window.Conversation.Inlines.OfType<Hyperlink>().Count() != 1)
+                throw new InvalidOperationException("History navigation retained stale source links.");
             window.NewerChat.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             CheckPage(2, 13);
             if (window.Question.Text != "Draft" || handler.Calls != 0)

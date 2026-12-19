@@ -18,8 +18,7 @@ public partial class SourcePreviewWindow : Window
         this.client = client;
         this.index = index;
         InitializeComponent();
-        var choices = index.Payload.GetProperty("anchors").EnumerateArray()
-            .Select(ToChoice).OfType<AnchorChoice>().ToArray();
+        var choices = Choices(index).ToArray();
         Anchors.ItemsSource = choices;
         Anchors.SelectedIndex = anchorId is null ? 0 : Array.FindIndex(choices, choice => choice.Id == anchorId);
         if (anchorId is not null && Anchors.SelectedIndex >= 0)
@@ -113,6 +112,9 @@ public partial class SourcePreviewWindow : Window
         }
     }
 
+    internal static IEnumerable<AnchorChoice> Choices(VerifiedDocumentIndex index) =>
+        index.Payload.GetProperty("anchors").EnumerateArray().Select(ToChoice).OfType<AnchorChoice>();
+
     private static AnchorChoice? ToChoice(JsonElement anchor)
     {
         var id = anchor.GetProperty("id").GetString()!;
@@ -140,5 +142,5 @@ public partial class SourcePreviewWindow : Window
         return null;
     }
 
-    private sealed record AnchorChoice(string Id, string Label);
+    internal sealed record AnchorChoice(string Id, string Label);
 }
