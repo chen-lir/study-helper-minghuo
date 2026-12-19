@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private bool registered;
     private bool busy;
     private bool refreshing;
+    private CancellationTokenSource? manualQuery;
     private bool syncingRemovals;
     private CancellationTokenSource? currentUpload;
     private Guid? uploadingDocument;
@@ -235,8 +236,16 @@ public partial class MainWindow : Window
         });
     }
 
-    private async void RefreshClick(object sender, RoutedEventArgs e) =>
+    private async void RefreshClick(object sender, RoutedEventArgs e)
+    {
+        if (manualQuery is not null)
+        {
+            RefreshButton.IsEnabled = false;
+            manualQuery.Cancel();
+            return;
+        }
         await RunAsync(token => RefreshAsync(all: true, token));
+    }
 
     private async void RemoveClick(object sender, RoutedEventArgs e)
     {
@@ -339,11 +348,33 @@ public partial class MainWindow : Window
         if (records.Length == 0 && pendingChat.Count == 0)
             return;
         await EnsureRegistered(token);
-        var failures = await RefreshStatusesAsync(store, client!, records, token);
+        var cancelled = false;
+        var failures = 0;
+        using var query = CancellationTokenSource.CreateLinkedTokenSource(token);
+        if (all && records.Length > 0)
+        {
+            manualQuery = query;
+            UpdateActions();
+        }
+        try
+        {
+            failures = await RefreshStatusesAsync(store, client!, records, query.Token);
+        }
+        catch (OperationCanceledException) when (query.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            cancelled = true;
+        }
+        finally
+        {
+            manualQuery = null;
+            if (!token.IsCancellationRequested)
+                UpdateActions();
+        }
         if ((all || !busy) && !token.IsCancellationRequested)
         {
             Reload();
-            Message.Text = failures == 0 ? "" : $"有 {failures} 份资料未能刷新，已保留原状态，请稍后重试。";
+            Message.Text = cancelled ? "已停止本次查询，已刷新的状态已保留，后台分析继续进行。"
+                : failures == 0 ? "" : $"有 {failures} 份资料未能刷新，已保留原状态，请稍后重试。";
         }
         if (pendingChat.Count > 0)
             await client!.SyncChatClearsAsync(store, token);
@@ -498,7 +529,8 @@ public partial class MainWindow : Window
     {
         var available = !busy && client is not null && store is not null;
         ImportButton.IsEnabled = available;
-        RefreshButton.IsEnabled = available && !refreshing;
+        RefreshButton.Content = manualQuery is null ? "刷新状态" : "停止查询";
+        RefreshButton.IsEnabled = manualQuery is null ? available && !refreshing : !manualQuery.IsCancellationRequested;
         ResumeButton.IsEnabled = available &&
             Documents.SelectedItem is DocumentRow { Document.State: "awaiting_upload" };
         RetryAnalysisButton.IsEnabled = available &&
