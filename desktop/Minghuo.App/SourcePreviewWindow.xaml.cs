@@ -31,10 +31,26 @@ public partial class SourcePreviewWindow : Window
 
     private async void ShowSelected(object sender, RoutedEventArgs e) => await ShowSelectedAsync();
 
+    private async void Navigate(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button { IsEnabled: true } || closing.IsCancellationRequested)
+            return;
+        Anchors.SelectedIndex += sender == PreviousAnchor ? -1 : 1;
+        await ShowSelectedAsync();
+    }
+
+    private void UpdateActions()
+    {
+        var current = Anchors.SelectedIndex;
+        OpenAnchor.IsEnabled = Anchors.IsEnabled && current >= 0;
+        PreviousAnchor.IsEnabled = OpenAnchor.IsEnabled && current > 0;
+        NextAnchor.IsEnabled = OpenAnchor.IsEnabled && current + 1 < Anchors.Items.Count;
+    }
+
     private void ResetPreview()
     {
         OpenAnchor.Content = "查看位置";
-        OpenAnchor.IsEnabled = Anchors.IsEnabled && Anchors.SelectedItem is not null;
+        UpdateActions();
         Position.Text = Anchors.SelectedItem is null ? "没有可预览的原文位置。" : "选择要查看的原文位置。";
         PreviewScroll.ScrollToTop();
         Page.Source = null;
@@ -91,8 +107,8 @@ public partial class SourcePreviewWindow : Window
         {
             if (!closing.IsCancellationRequested)
             {
-                OpenAnchor.IsEnabled = Anchors.SelectedItem is not null;
                 Anchors.IsEnabled = true;
+                UpdateActions();
             }
         }
     }
