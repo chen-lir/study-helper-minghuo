@@ -25,6 +25,7 @@ from .explanations import (
     clear_chat_epoch,
     ensure_epoch_current,
     finish_explanation,
+    mark_retryable_failure,
     reserve_explanation,
 )
 from .ollama_summary import OllamaSummary, validate_bullets, validate_sections
@@ -538,6 +539,7 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 finish_explanation(db, key, expires, result)
 
         reader = None
+        pending = None
         try:
             reader = await run_in_threadpool(authorized_reader, authorization, doc_id)
             cached, pending = await run_in_threadpool(prepare)
@@ -604,6 +606,8 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 await run_in_threadpool(persist, key, expires, result)
             return JSONResponse(result)
         except TransferError as exc:
+            if pending is not None and exc.status in (429, 503):
+                await run_in_threadpool(mark_retryable_failure, engine, key, expires)
             return problem(
                 request,
                 exc.status,
@@ -612,6 +616,8 @@ def create_app(summary_model=None, detail_model=None, question_model=None) -> Fa
                 exc.status in (429, 503) or exc.code == "REQUEST_IN_PROGRESS",
             )
         except (TimeoutError, AnalysisError):
+            if pending is not None:
+                await run_in_threadpool(mark_retryable_failure, engine, key, expires)
             return problem(
                 request, 503, "PARSER_TIMEOUT", "Explanation unavailable", True
             )

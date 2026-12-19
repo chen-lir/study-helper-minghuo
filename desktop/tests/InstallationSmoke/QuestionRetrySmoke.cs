@@ -78,7 +78,7 @@ internal static class QuestionRetrySmoke
             if (handler.Calls != 3 || store.ReadRecentChat(doc.Id, 1).Count != 0 ||
                 window.RetryPanel.Visibility != Visibility.Collapsed)
                 throw new InvalidOperationException("Retry reused a cleared conversation.");
-            await VerifySwitchAsync(window);
+            await VerifySwitchAsync(window, doc.Id);
         }
         finally
         {
@@ -86,7 +86,7 @@ internal static class QuestionRetrySmoke
         }
     }
 
-    private static async Task VerifySwitchAsync(LearningWindow window)
+    private static async Task VerifySwitchAsync(LearningWindow window, Guid documentId)
     {
         var fixture = new Window
         {
@@ -105,11 +105,27 @@ internal static class QuestionRetrySmoke
             window.StartButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             if (!window.PauseButton.IsEnabled || window.WindowChoices.IsEnabled)
                 throw new InvalidOperationException("The confirmed window was not locked during sharing.");
+            window.UpdateSummary(new ReadingLocation(documentId, 1, "page-1", 1));
+            if (window.RetrySummaryButton.Visibility != Visibility.Visible)
+                throw new InvalidOperationException("A failed summary could not be retried.");
+            window.RetrySummaryButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            if (!window.Summary.Text.Contains("Recovered summary") || window.RetrySummaryButton.Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("Summary retry did not restore the current reading points.");
+            window.DetailButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            if (window.DetailButton.Content.ToString() != "重试讲解")
+                throw new InvalidOperationException("Detail retry was not offered.");
+            window.DetailButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            if (!window.DetailText.Text.Contains("Recovered detail"))
+                throw new InvalidOperationException("Detail retry failed.");
+            window.UpdateSummary(new ReadingLocation(documentId, 1, "page-2", 1));
+            if (window.RetrySummaryButton.Visibility != Visibility.Visible || window.DetailText.Text.Length != 0)
+                throw new InvalidOperationException("Changing pages reused the previous explanation.");
             window.SwitchWindowButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
             while (!window.WindowChoices.IsEnabled)
                 await Task.Delay(10, timeout.Token);
-            if (window.WindowChoices.SelectedIndex != -1 || window.StartButton.IsEnabled ||
+            if (window.RetrySummaryButton.Visibility != Visibility.Collapsed ||
+                window.WindowChoices.SelectedIndex != -1 || window.StartButton.IsEnabled ||
                 window.PauseButton.IsEnabled || window.ExpandButton.Content.ToString() != "明惑 · 空闲")
                 throw new InvalidOperationException("Switching failed to stop the old session and require new consent.");
         }
@@ -128,6 +144,7 @@ internal static class QuestionRetrySmoke
     private sealed class QuestionService(Guid documentId) : HttpMessageHandler
     {
         private string? original;
+        private readonly Dictionary<Guid, string> explanations = new();
         public int Calls { get; private set; }
         public bool FailNext { get; set; } = true;
 
@@ -136,6 +153,27 @@ internal static class QuestionRetrySmoke
             if (request.RequestUri?.AbsolutePath != $"/v1/documents/{documentId:D}/explanations")
                 throw new InvalidOperationException("Unexpected question target.");
             var payload = await request.Content!.ReadAsStringAsync(token);
+            using var json = JsonDocument.Parse(payload);
+            var body = json.RootElement;
+            var kind = body.GetProperty("kind").GetString();
+            if (kind is "summary" or "detail")
+            {
+                var requestId = body.GetProperty("requestId").GetGuid();
+                if (explanations.TryAdd(requestId, payload))
+                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                if (explanations[requestId] != payload)
+                    throw new InvalidOperationException("Explanation retry changed its original request.");
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        requestId, kind, revision = 1, location = new { anchorId = "page-1" },
+                        bullets = new[] { new { text = "Recovered summary" } },
+                        answerSections = new[] { new { label = "sourceExplanation", text = "Recovered detail" } },
+                        references = Array.Empty<object>()
+                    }))
+                };
+            }
             Calls++;
             if (FailNext)
             {
@@ -145,7 +183,6 @@ internal static class QuestionRetrySmoke
             }
             if (original != payload)
                 throw new InvalidOperationException("Retry changed request identity, context or question.");
-            using var json = JsonDocument.Parse(payload);
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = JsonContent.Create(new

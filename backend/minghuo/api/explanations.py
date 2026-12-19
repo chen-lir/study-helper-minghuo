@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from .deletion_storage import tombstone, try_document_lock
 from .documents import get_document
@@ -118,7 +119,10 @@ def reserve_explanation(db, install_id, doc_id, request):
             raise TransferError(409, "REPLAY_MISMATCH")
         if current["result"] is None:
             raise TransferError(409, "REQUEST_IN_PROGRESS")
-        return current["result"], None
+        if current["result"] != {"retryableFailure": True}:
+            return current["result"], None
+        # Authentication serializes reservations for this installation.
+        db.execute(receipts.delete().where(key))
 
     texts = dict(
         db.execute(
@@ -154,6 +158,21 @@ def reserve_explanation(db, install_id, doc_id, request):
         )
     )
     return None, (key, expires, anchor, ids, texts, legacy)
+
+
+def mark_retryable_failure(engine, key, expires):
+    try:
+        with engine.begin() as db:
+            db.execute(
+                receipts.update()
+                .where(
+                    key, receipts.c.expires_at == expires, receipts.c.result.is_(None)
+                )
+                .values(result={"retryableFailure": True})
+            )
+    except SQLAlchemyError:
+        # The original reservation will expire if the database is unavailable.
+        return
 
 
 def finish_explanation(db, key, expires, result):

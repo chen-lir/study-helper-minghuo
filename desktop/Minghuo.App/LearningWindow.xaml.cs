@@ -31,6 +31,8 @@ public partial class LearningWindow : Window
     private ExplanationReference? detailReference;
     private ReadingLocation? summaryLocation;
     private CancellationTokenSource? summaryRequest;
+    private Guid summaryId;
+    private Guid? failedDetailId;
     private long summaryGeneration;
     private WindowTarget? confirmed;
     private CancellationTokenSource? active;
@@ -242,6 +244,9 @@ public partial class LearningWindow : Window
             return;
         ClearDetail();
         summaryGeneration++;
+        summaryRequest?.Cancel();
+        summaryId = Guid.NewGuid();
+        RetrySummaryButton.Visibility = Visibility.Collapsed;
         summaryLocation = location;
         Summary.Visibility = location is null ? Visibility.Collapsed : Visibility.Visible;
         Summary.Text = location is null ? "" : "正在生成阅读要点…";
@@ -249,11 +254,19 @@ public partial class LearningWindow : Window
         UpdateActions();
     }
 
+    private void RetrySummaryClick(object sender, RoutedEventArgs e)
+    {
+        if (RetrySummaryButton.Visibility == Visibility.Visible)
+            StartLatestSummary();
+    }
+
     private void StartLatestSummary()
     {
         if (summaryRequest is not null || summaryLocation is not ReadingLocation location ||
             active is not { IsCancellationRequested: false } session)
             return;
+        RetrySummaryButton.Visibility = Visibility.Collapsed;
+        Summary.Text = "正在生成阅读要点…";
         summaryRequest = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
         _ = LoadSummaryAsync(location, summaryGeneration, summaryRequest);
     }
@@ -262,7 +275,7 @@ public partial class LearningWindow : Window
     {
         try
         {
-            var points = await client.GetReadingSummaryAsync(location, Guid.NewGuid(), operation.Token);
+            var points = await client.GetReadingSummaryAsync(location, summaryId, operation.Token);
             if (generation == summaryGeneration && !operation.IsCancellationRequested)
                 Summary.Text = string.Join(Environment.NewLine, points.Select(point => "• " + point));
         }
@@ -270,7 +283,10 @@ public partial class LearningWindow : Window
             InvalidDataException or JsonException or OperationCanceledException)
         {
             if (generation == summaryGeneration && !operation.IsCancellationRequested)
+            {
                 Summary.Text = "阅读要点暂不可用。";
+                RetrySummaryButton.Visibility = Visibility.Visible;
+            }
         }
         finally
         {
@@ -278,12 +294,13 @@ public partial class LearningWindow : Window
             operation.Dispose();
             if (generation != summaryGeneration)
                 StartLatestSummary();
-        UpdateActions();
+            UpdateActions();
         }
     }
 
     private void ClearSummary()
     {
+        RetrySummaryButton.Visibility = Visibility.Collapsed;
         summaryRequest?.Cancel();
         ClearDetail();
         summaryGeneration++;
@@ -297,6 +314,7 @@ public partial class LearningWindow : Window
         if (summaryLocation is not ReadingLocation location || detailRequest is not null ||
             active is not { IsCancellationRequested: false } session)
             return;
+        var requestId = failedDetailId ?? Guid.NewGuid();
         ClearDetail();
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
         detailRequest = operation;
@@ -305,7 +323,7 @@ public partial class LearningWindow : Window
         UpdateActions();
         try
         {
-            var value = await client.GetReadingDetailAsync(location, Guid.NewGuid(), operation.Token);
+            var value = await client.GetReadingDetailAsync(location, requestId, operation.Token);
             if (!ReferenceEquals(detailRequest, operation) || operation.IsCancellationRequested)
                 return;
             DetailText.Text = string.Join(Environment.NewLine + Environment.NewLine,
@@ -321,7 +339,11 @@ public partial class LearningWindow : Window
             InvalidDataException or JsonException or OperationCanceledException)
         {
             if (ReferenceEquals(detailRequest, operation) && !operation.IsCancellationRequested)
+            {
+                failedDetailId = requestId;
+                DetailButton.Content = "重试讲解";
                 DetailText.Text = "详细讲解暂不可用，请稍后重试。";
+            }
         }
         finally
         {
@@ -492,6 +514,8 @@ public partial class LearningWindow : Window
 
     private void ClearDetail()
     {
+        failedDetailId = null;
+        DetailButton.Content = "详细讲解";
         detailRequest?.Cancel();
         detailRequest = null;
         detailReference = null;
