@@ -917,14 +917,24 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
         assert calls == [{"span-1": "原文要点和证据"}]
 
         forged = True
+        failed_summary = dict(request, requestId=str(uuid4()))
         assert (
-            client.post(
-                url, headers=auth, json=dict(request, requestId=str(uuid4()))
-            ).json()["code"]
+            client.post(url, headers=auth, json=failed_summary).json()["code"]
             == "INVALID_MODEL_RESPONSE"
         )
 
         forged = False
+        changed = dict(failed_summary, location={"anchorId": "paragraph-2"})
+        assert (
+            client.post(url, headers=auth, json=changed).json()["code"]
+            == "REPLAY_MISMATCH"
+        )
+        recovered = client.post(url, headers=auth, json=failed_summary)
+        assert recovered.status_code == 200
+        assert (
+            client.post(url, headers=auth, json=failed_summary).json()
+            == recovered.json()
+        )
         with registry_db.begin() as db:
             db.execute(evidence.delete())
         assert (
@@ -952,11 +962,12 @@ def test_summary_requires_authorized_position_and_valid_evidence(registry_db):
             == "REPLAY_MISMATCH"
         )
         forged = True
-        invalid = client.post(
-            url, headers=auth, json=dict(detail, requestId=str(uuid4()))
-        )
+        failed_detail = dict(detail, requestId=str(uuid4()))
+        invalid = client.post(url, headers=auth, json=failed_detail)
         assert invalid.status_code == 503
         assert invalid.json()["code"] == "INVALID_MODEL_RESPONSE"
+        forged = False
+        assert client.post(url, headers=auth, json=failed_detail).status_code == 200
 
         history = [{"role": "user", "text": "之前的问题"}]
         question = dict(
